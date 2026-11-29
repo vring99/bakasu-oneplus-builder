@@ -21,7 +21,7 @@ on:
         description: "启用 Unicode 绕过修复"
         required: false
         type: boolean
-        default: true
+        default: false
   workflow_call:
     inputs:
       BAKASU_VERSION:
@@ -31,7 +31,7 @@ on:
       UNI:
         required: false
         type: boolean
-        default: true
+        default: false
 
 
 jobs:

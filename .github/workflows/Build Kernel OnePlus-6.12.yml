@@ -14,7 +14,7 @@ on:
         description: "Enable Unicode compatibility fix"
         required: false
         type: boolean
-        default: true
+        default: false
 
 jobs:
   vring-bakasu-6-12:
