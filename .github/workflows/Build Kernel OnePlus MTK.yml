@@ -16,6 +16,7 @@ on:
           - "35285"
           - "35295"
           - "35305"
+          - "35315"
         default: "35295"
       UNI:
         description: "启用 Unicode 绕过修复"

@@ -29,7 +29,7 @@ class NativeTypeKeysWorkflowTests(unittest.TestCase):
             step = source[index]
             expected = ("inputs.ksu_variant == 'BakaSU Pro' && "
                         "(inputs.bakasu_version == '35285' || inputs.bakasu_version == '35295') && inputs.enable_susfs") if GKI else (
-                        "(inputs.BAKASU_VERSION == '35285' || inputs.BAKASU_VERSION == '35295') && env.KERNEL_VERSION != '6.18'")
+                        "fromJSON(inputs.BAKASU_VERSION) >= 35285 && env.KERNEL_VERSION != '6.18'")
             self.assertEqual(step["if"], expected, name)
             before = "\n".join(s.get("run", "") for s in source[:index])
             self.assertIn('scripts/checkout_bakasu.sh" "$BAKASU_COMMIT"', before)

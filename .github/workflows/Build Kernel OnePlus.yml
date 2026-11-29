@@ -90,6 +90,7 @@ jobs:
         id: bakasu_version
         run: |
           case "$BAKASU_VERSION" in
+            35315) commit=0fd0f0cd80736138625caab4ff8fe2155e7e5edd ;;
             35305) commit=5d3c0d1ac8deaa5117526b07c5dca1b451a03c7c ;;
             35295) commit=36c14ab8cd7b69a707f6dd3aabd5805a837036fd ;;
             35285) commit=7f9baf5baf904edcbc9f339c792215b32fae0be0 ;;
@@ -1076,7 +1077,7 @@ jobs:
 
       - name: Repair native BakaSU Pro SUSFS type keys
         id: bakasu_susfs_type_keys
-        if: (inputs.BAKASU_VERSION == '35285' || inputs.BAKASU_VERSION == '35295') && env.KERNEL_VERSION != '6.18'
+        if: fromJSON(inputs.BAKASU_VERSION) >= 35285 && env.KERNEL_VERSION != '6.18'
         run: |
           KERNEL_PLATFORM="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform"
           test -f "$KERNEL_PLATFORM/common/arch/arm64/configs/gki_defconfig"
