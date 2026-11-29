@@ -38,7 +38,7 @@ on:
         type: boolean
         description: "启用 Unicode 绕过修复"
         required: false
-        default: true
+        default: false
       BUILD_TIME:
         type: string
         description: "自定义构建时间 (输入F使用当前时间)"
