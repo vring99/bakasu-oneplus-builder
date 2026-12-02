@@ -1,4 +1,9 @@
-name: oplus-bakasu-pro-35325-pad3pro-sync-recovery
+name: oplus-bakasu-pro-vring-test
+run-name: BakaSU Pro 35325 Pad 3 Pro sync recovery
+
+permissions:
+  contents: write
+  actions: write
 
 on:
   workflow_dispatch:  # This allows this workflow to be called from another workflow
