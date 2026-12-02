@@ -2,7 +2,7 @@ name: Verify private BakaSU source
 
 on:
   push:
-    branches: [codex/pro-35305]
+    branches: [codex/pro-35305, codex/35315-full-20261129]
     paths:
       - scripts/checkout_bakasu.sh
       - .github/workflows/bakasu-source-check.yml
@@ -29,9 +29,11 @@ jobs:
           cd "$RUNNER_TEMP/source-check"
           printf 'menu "Drivers"\nendmenu\n' > common/drivers/Kconfig
           touch common/drivers/Makefile
-          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" 5d3c0d1ac8deaa5117526b07c5dca1b451a03c7c
-          grep -Fx 'KSU_VERSION := 35305' KernelSU/kernel/Kbuild
+          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" ddc06daf026867e537a3c8d532f1223d5b3cc920
+          grep -Fx 'KSU_VERSION := 35325' KernelSU/kernel/Kbuild
           grep -Fx '4.3.0' KernelSU/kernel/VERSION
+          grep -Fx 'extra["managerVersionCode"] = 35325' KernelSU/manager/build.gradle.kts
+          grep -Fx 'const MAINTENANCE_VERSION_CODE: u32 = 35325;' KernelSU/userspace/ksud/build.rs
           test -L common/drivers/kernelsu
           if compgen -G "$RUNNER_TEMP/bakasu-ssh.*"; then
             echo "::error::Temporary SSH data was not cleaned up"
