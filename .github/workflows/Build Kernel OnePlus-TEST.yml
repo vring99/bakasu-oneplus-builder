@@ -1,4 +1,4 @@
-name: oplus-bakasu-pro-vring-test
+name: oplus-bakasu-pro-35325-pad3pro-sync-recovery
 
 on:
   workflow_dispatch:  # This allows this workflow to be called from another workflow
@@ -8,8 +8,8 @@ on:
         required: false
         type: choice
         options:
-          - "35275"
-        default: "35275"
+          - "35325"
+        default: "35325"
       UNI:
         description: "启用 Unicode 绕过修复"
         required: false
@@ -25,36 +25,17 @@ jobs:
       matrix:
         include:
 
-          - file: oneplus_12_141
+          - file: oneplus_pad_3_pro_Canary
             sched: false
             ipv6: true
-
-          - file: oneplus_ace3_pro_141
-            sched: false
-            ipv6: true
-          - file: oneplus_ace3_pro_118
-            sched: false
-            ipv6: true
-
-          - file: oneplus_ace5_118
-            sched: false
-            ipv6: true
-          - file: oneplus_ace5_141
-            sched: false
-            ipv6: true
-
-          - file: oneplus_ace6_ultra_vring
-            sched: false
-            ipv6: false
-    #uses: ./.github/workflows/build-kernel-original-make-test.yml
     uses: ./.github/workflows/build-kernel-original-make.yml
     secrets: inherit
     with:
       FILE: ${{ matrix.file }}
-      BAKASU_VERSION: ${{ inputs.BAKASU_VERSION || '35275' }}
+      BAKASU_VERSION: ${{ inputs.BAKASU_VERSION }}
       UNI: ${{ inputs.UNI }}
       HOOK: "manual"
-      SUSFS_CI: "NoN"
+      SUSFS_CI: "CI"
       KSU_META: "susfs-main/vring/"
       BUILD_TIME:  "Mon Aug 18 09:30:24 UTC 2024"
       SCHED: ${{ matrix.sched }}

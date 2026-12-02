@@ -367,7 +367,22 @@ jobs:
           
           echo "使用$MANIFEST_REPO/$MANIFEST_REPO_NAME($MANIFEST_BRANCH)初始化仓库..."
           repo init -u "$BASE_URL" -b "$MANIFEST_BRANCH" -m "${FILE}.xml" --depth=1 --no-clone-bundle --no-tags
-          repo sync -c -j$(nproc) --no-clone-bundle --no-tags --force-sync
+          if [[ "$FILE" == oneplus_pad_3_pro_Canary ]]; then
+            export GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=90
+            sync_args=(-c --no-clone-bundle --no-tags --force-sync --verbose)
+            echo "::notice::Pad 3 Pro: fetching manifest projects with four workers"
+            if timeout --kill-after=30s 20m repo sync --network-only --fail-fast --retry-fetches=2 -j4 "${sync_args[@]}"; then
+              :
+            else
+              rc=$?
+              echo "::warning::Pad 3 Pro fetch exited with status $rc; retrying missing objects with two workers"
+              timeout --kill-after=30s 20m repo sync --network-only --fail-fast --retry-fetches=2 -j2 "${sync_args[@]}"
+            fi
+            echo "::notice::Pad 3 Pro: checking out fetched sources without network"
+            timeout --kill-after=30s 10m repo sync --local-only -j4 "${sync_args[@]}"
+          else
+            repo sync -c -j$(nproc) --no-clone-bundle --no-tags --force-sync
+          fi
           
           KERNEL_REPOS=""
           KERNEL_REPOS_PATH=$(find . -type f -name "build.config.msm.common" | head -n 1)
