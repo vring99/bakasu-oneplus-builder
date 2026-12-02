@@ -369,17 +369,31 @@ jobs:
           repo init -u "$BASE_URL" -b "$MANIFEST_BRANCH" -m "${FILE}.xml" --depth=1 --no-clone-bundle --no-tags
           if [[ "$FILE" == oneplus_pad_3_pro_Canary ]]; then
             export GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=90
+            git config --global http.https://git.codelinaro.org/.version HTTP/1.1
             sync_args=(-c --no-clone-bundle --no-tags --force-sync --verbose)
-            echo "::notice::Pad 3 Pro: fetching manifest projects with four workers"
-            if timeout --kill-after=30s 20m repo sync --network-only --fail-fast --retry-fetches=2 -j4 "${sync_args[@]}"; then
-              :
-            else
-              rc=$?
-              echo "::warning::Pad 3 Pro fetch exited with status $rc; retrying missing objects with two workers"
-              timeout --kill-after=30s 20m repo sync --network-only --fail-fast --retry-fetches=2 -j2 "${sync_args[@]}"
+            fetch_args=(--network-only --optimized-fetch --retry-fetches=3)
+            fetch_status=1
+            for workers in 3 2 1; do
+              echo "::notice::Pad 3 Pro: fetching manifest projects with $workers worker(s)"
+              if timeout --kill-after=30s 15m repo sync "-j$workers" "${fetch_args[@]}" "${sync_args[@]}"; then
+                fetch_status=0
+                break
+              else
+                fetch_status=$?
+              fi
+              echo "::warning::Pad 3 Pro fetch with $workers worker(s) exited with status $fetch_status"
+              if [[ "$workers" != 1 ]]; then
+                sleep 45
+              fi
+            done
+            if [[ "$fetch_status" != 0 ]]; then
+              exit "$fetch_status"
             fi
             echo "::notice::Pad 3 Pro: checking out fetched sources without network"
             timeout --kill-after=30s 10m repo sync --local-only -j4 "${sync_args[@]}"
+            test "$(git -C kernel_platform/prebuilts/clang/host/linux-x86 rev-parse HEAD)" = 7cb95284aba215c2e1bbb70f545867f3d9295d58
+            test "$(git -C kernel_platform/prebuilts/build-tools rev-parse HEAD)" = 951b0e9b947327fe485b2553faef2ed34f8e148d
+            echo "Pad 3 Pro: verified original Clang and build-tools commits"
           else
             repo sync -c -j$(nproc) --no-clone-bundle --no-tags --force-sync
           fi
