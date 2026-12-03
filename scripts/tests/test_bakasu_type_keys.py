@@ -44,7 +44,8 @@ class NativeTypeKeysWorkflowTests(unittest.TestCase):
         for name in BUILDERS:
             step = next(s for s in steps(name) if s.get("id") == "bakasu_susfs_type_keys")
             run = step["run"]
-            self.assertEqual(run.count('python3 "$KSU_SOURCE/scripts/susfs_type_keys.py"'), 2)
+            self.assertEqual(run.count('python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_susfs_type_keys.py" '
+                                       '--native "$KSU_SOURCE/scripts/susfs_type_keys.py"'), 2)
             self.assertIn('/common/fs/susfs.c" --check', run)
             self.assertEqual(run.count('python3 "$KSU_SOURCE/scripts/susfs_context_buffer.py"'), 2)
             self.assertIn('/common/security/selinux/ss/services.c" --check', run)
@@ -81,7 +82,9 @@ python3() {
                     self.assertEqual(result.returncode, apply or check, result.stdout + result.stderr)
                     actual = calls.read_text().splitlines()
                     self.assertEqual(len(actual), 1 if apply else 2 if check else 4)
-                    expected = f"{platform.as_posix()}/KernelSU/scripts/susfs_type_keys.py --file {platform.as_posix()}/common/fs/susfs.c"
+                    expected = (f"{root.as_posix()}/scripts/check_bakasu_susfs_type_keys.py "
+                                f"--native {platform.as_posix()}/KernelSU/scripts/susfs_type_keys.py "
+                                f"--file {platform.as_posix()}/common/fs/susfs.c")
                     self.assertEqual(actual[0], expected)
                     if not apply:
                         self.assertEqual(actual[1], expected + " --check")

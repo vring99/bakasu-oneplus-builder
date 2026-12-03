@@ -1088,8 +1088,8 @@ jobs:
             exit 0
           fi
           KSU_SOURCE="$KERNEL_PLATFORM/KernelSU"
-          python3 "$KSU_SOURCE/scripts/susfs_type_keys.py" --file "$KERNEL_PLATFORM/common/fs/susfs.c"
-          python3 "$KSU_SOURCE/scripts/susfs_type_keys.py" --file "$KERNEL_PLATFORM/common/fs/susfs.c" --check
+          python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_susfs_type_keys.py" --native "$KSU_SOURCE/scripts/susfs_type_keys.py" --file "$KERNEL_PLATFORM/common/fs/susfs.c"
+          python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_susfs_type_keys.py" --native "$KSU_SOURCE/scripts/susfs_type_keys.py" --file "$KERNEL_PLATFORM/common/fs/susfs.c" --check
           python3 "$KSU_SOURCE/scripts/susfs_context_buffer.py" --file "$KERNEL_PLATFORM/common/security/selinux/ss/services.c"
           python3 "$KSU_SOURCE/scripts/susfs_context_buffer.py" --file "$KERNEL_PLATFORM/common/security/selinux/ss/services.c" --check
 

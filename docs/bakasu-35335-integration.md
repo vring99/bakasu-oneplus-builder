@@ -6,3 +6,9 @@
   unchanged.
 - The private source check verifies the two proc translation units are included
   by Kbuild and runs the scoped-LSM and proc-policy C fixtures from the pinned tree.
+
+The original 6.1 run rejected the upstream SUSFS exact-key implementation
+present at `8bd87bb255a16577271e22ac14fa78828fdd07e0`. The builder accepts its
+positive duplicate guard only when the pinned validator also accepts all
+remaining assertions. This extra check is in memory only: the upstream C
+bytes, native context-buffer repair, and Pro source pin stay unchanged.
