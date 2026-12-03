@@ -21,7 +21,7 @@ KERNEL_PINS = {
     "35305": "5d3c0d1ac8deaa5117526b07c5dca1b451a03c7c",
     "35315": "2788f3f20daed12160106294f0bb3c98aa7672f2",
     "35325": "ddc06daf026867e537a3c8d532f1223d5b3cc920",
-    "35335": "1699d9e145d32ad3f6ea3a7339137ea3c4a190c7",
+    "35335": "f44cbae5c1ce6633cc4657fc5b971703c4ffef5e",
 }
 FULL_ENTRIES = {"Build Kernel OnePlus MTK.yml": 21, "Build Kernel OnePlus Snapdragon.yml": 51}
 BASH = os.environ.get("BAKASU_TEST_BASH", "bash")

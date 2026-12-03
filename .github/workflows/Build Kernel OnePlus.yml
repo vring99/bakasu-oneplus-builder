@@ -91,7 +91,7 @@ jobs:
         run: |
           case "$BAKASU_VERSION" in
             35325) commit=ddc06daf026867e537a3c8d532f1223d5b3cc920 ;;
-            35335) commit=1699d9e145d32ad3f6ea3a7339137ea3c4a190c7 ;;
+            35335) commit=f44cbae5c1ce6633cc4657fc5b971703c4ffef5e ;;
             35315) commit=2788f3f20daed12160106294f0bb3c98aa7672f2 ;;
             35305) commit=5d3c0d1ac8deaa5117526b07c5dca1b451a03c7c ;;
             35295) commit=36c14ab8cd7b69a707f6dd3aabd5805a837036fd ;;

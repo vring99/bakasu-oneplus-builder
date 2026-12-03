@@ -29,7 +29,7 @@ jobs:
           cd "$RUNNER_TEMP/source-check"
           printf 'menu "Drivers"\nendmenu\n' > common/drivers/Kconfig
           touch common/drivers/Makefile
-          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" 1699d9e145d32ad3f6ea3a7339137ea3c4a190c7
+          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" f44cbae5c1ce6633cc4657fc5b971703c4ffef5e
           grep -Fx 'KSU_VERSION := 35335' KernelSU/kernel/Kbuild
           grep -Fx 'kernelsu-objs += feature/proc_app_access.o' KernelSU/kernel/Kbuild
           grep -Fx 'kernelsu-objs += feature/proc_app_query.o' KernelSU/kernel/Kbuild
