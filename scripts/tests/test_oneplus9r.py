@@ -128,10 +128,24 @@ class ContractTests(unittest.TestCase):
     def test_gsi_export_crc_is_checked_before_full_image(self):
         build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
         self.assertIn("KBUILD_SYMTYPES=1", build)
-        self.assertIn("scripts/genksyms/genksyms -w", build)
+        self.assertNotIn("scripts/genksyms/genksyms -w", build)
         self.assertIn("__crc_gsi_write_channel_scratch", build)
+        self.assertIn('cmp "$gsi_before" "$gsi_after"', build)
         self.assertLess(build.index("__crc_gsi_write_channel_scratch"),
                         build.index('make "${args[@]}" -j"$(nproc)" Image'))
+
+    def test_gsi_return_annotation_does_not_change_union_packing(self):
+        original = ("union __packed gsi_channel_scratch { int value; };\n"
+                    "static union __packed gsi_channel_scratch __gsi_update_mhi_channel_scratch(\n"
+                    "unsigned long chan_hdl, struct __packed gsi_mhi_channel_scratch mscr)\n"
+                    "{ union __packed gsi_channel_scratch scr; return scr; }\n")
+        fixed = target.gsi_return_type(original)
+        self.assertEqual(fixed, original.replace(
+            "static union __packed gsi_channel_scratch __gsi_update_mhi_channel_scratch(",
+            "static union gsi_channel_scratch __gsi_update_mhi_channel_scratch("))
+        self.assertEqual(target.gsi_return_type(fixed), fixed)
+        with self.assertRaises(ValueError):
+            target.gsi_return_type("unexpected driver source")
 
     def test_package_has_real_version_checks_and_full_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,6 +188,14 @@ class ContractTests(unittest.TestCase):
 
 @unittest.skipUnless(SOURCE and LEGACY and REFERENCE, "Pinned real source snapshots not supplied")
 class RealSourceTests(unittest.TestCase):
+    def test_pinned_gsi_private_return_annotation_matches_parser_failure(self):
+        source = subprocess.check_output(["git", "-C", SOURCE, "show",
+                                          "HEAD:drivers/platform/msm/gsi/gsi.c"]).decode()
+        fixed = target.gsi_return_type(source)
+        self.assertEqual(source.count("__packed"), fixed.count("__packed") + 1)
+        self.assertIn("EXPORT_SYMBOL(gsi_write_channel_scratch);", fixed)
+        self.assertIn("union __packed gsi_channel_scratch scr;", fixed)
+
     def test_pinned_official_feature_values_cover_failed_link_symbols(self):
         text = subprocess.check_output(["git", "-C", SOURCE, "show", "HEAD:oplus_native_features.mk"]).decode()
         values = target.native_environment(text)

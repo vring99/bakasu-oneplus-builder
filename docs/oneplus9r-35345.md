@@ -76,6 +76,13 @@ and router-boost implementations rather than substituting stubs. The build uses
 `LLVM=1`, as specified by the official `build.config.common`; module version
 checking and relocation configuration are not disabled to bypass linker errors.
 
+The private GSI helper's redundant packed return annotation is removed, without
+changing its packed union definition, members, public prototypes, or function
+body. CI compares the original and repaired object's nonempty `.text` bytes and
+requires a real absolute `__crc_gsi_write_channel_scratch` before building Image.
+This checks unchanged compiled instructions, not complete driver compatibility.
+The historical parser failure is documented at https://stackoverflow.com/a/66250712.
+
 ## Initial CI checkout failure
 
 Run 47840932300 at builder 84412796f93edd7d756bb30522cec7082a5f9109

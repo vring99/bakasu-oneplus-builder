@@ -73,6 +73,14 @@ def strict_prototype(source, signature, parameters="void"):
     return once(source, old, new)
 
 
+def gsi_return_type(source):
+    old = "static union __packed gsi_channel_scratch __gsi_update_mhi_channel_scratch("
+    new = "static union gsi_channel_scratch __gsi_update_mhi_channel_scratch("
+    if new in source and old not in source:
+        return source
+    return once(source, old, new)
+
+
 def prepare_vendor(kernel):
     identity(kernel, KERNEL)
     for name, (signature, parameters) in VENDOR_PROTOTYPES.items():
@@ -256,7 +264,7 @@ def package(kernel, template, legacy, dist):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("integrate", "check", "vendor", "environment", "config", "package"))
+    parser.add_argument("command", choices=("integrate", "check", "vendor", "gsi", "environment", "config", "package"))
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--legacy", type=Path)
@@ -271,6 +279,10 @@ if __name__ == "__main__":
         check_config((args.kernel / "out/.config").read_text(encoding="utf-8"))
     elif args.command == "vendor":
         prepare_vendor(args.kernel)
+    elif args.command == "gsi":
+        identity(args.kernel, KERNEL)
+        path = args.kernel / "drivers/platform/msm/gsi/gsi.c"
+        path.write_bytes(gsi_return_type(path.read_bytes().decode("utf-8")).encode())
     elif args.command == "environment":
         identity(args.kernel, KERNEL)
         values = native_environment((args.kernel / "oplus_native_features.mk").read_text(encoding="utf-8"))

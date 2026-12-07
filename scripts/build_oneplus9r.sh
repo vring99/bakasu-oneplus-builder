@@ -34,8 +34,18 @@ python3 "$builder/scripts/oneplus9r.py" config --kernel "$KERNEL_ROOT"
 release="$(make "${args[@]}" -s kernelrelease)"
 test "$release" = '4.19.157-perf+'
 printf 'ONEPLUS9R_KERNEL_RELEASE=%s\n' "$release"
-make "${args[@]}" KBUILD_SYMTYPES=1 'GENKSYMS=scripts/genksyms/genksyms -w' \
-    drivers/platform/msm/gsi/gsi.o
+git diff --exit-code HEAD -- drivers/platform/msm/gsi/gsi.c
+gsi_before="${RUNNER_TEMP:?}/oneplus9r-gsi-before.text"
+gsi_after="$RUNNER_TEMP/oneplus9r-gsi-after.text"
+make "${args[@]}" KBUILD_SYMTYPES=1 drivers/platform/msm/gsi/gsi.o
+llvm-objcopy -O binary --only-section=.text out/drivers/platform/msm/gsi/gsi.o "$gsi_before"
+test -s "$gsi_before"
+python3 "$builder/scripts/oneplus9r.py" gsi --kernel "$KERNEL_ROOT"
+make "${args[@]}" KBUILD_SYMTYPES=1 drivers/platform/msm/gsi/gsi.o
+llvm-objcopy -O binary --only-section=.text out/drivers/platform/msm/gsi/gsi.o "$gsi_after"
+cmp "$gsi_before" "$gsi_after"
+sha256sum "$gsi_before" "$gsi_after"
+printf 'ONEPLUS9R_GSI_RUNTIME_TEXT=UNCHANGED\n'
 llvm-nm out/drivers/platform/msm/gsi/gsi.o | grep -E ' [Aa] __crc_gsi_write_channel_scratch$'
 printf 'ONEPLUS9R_GSI_EXPORT_CRC=PASS\n'
 make "${args[@]}" -j"$(nproc)" fs/notify/fdinfo.o fs/susfs.o fs/exec.o fs/open.o fs/stat.o \
