@@ -70,6 +70,14 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             target.adapt_patch(b"different reference")
 
+    def test_compat_assembler_prefix_keeps_the_arm_triplet(self):
+        original = "CC_COMPAT_CLANG_FLAGS += --prefix=$(COMPAT_GCC_TOOLCHAIN_DIR)\n"
+        fixed = target.compat_assembler(original)
+        self.assertIn("$(COMPAT_GCC_TOOLCHAIN_DIR)$(notdir $(CROSS_COMPILE_COMPAT))", fixed)
+        self.assertEqual(target.compat_assembler(fixed), fixed)
+        with self.assertRaises(ValueError):
+            target.compat_assembler("unexpected Makefile")
+
     def test_package_has_real_version_checks_and_full_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -109,6 +117,14 @@ class ContractTests(unittest.TestCase):
 
 @unittest.skipUnless(SOURCE and LEGACY and REFERENCE, "Pinned real source snapshots not supplied")
 class RealSourceTests(unittest.TestCase):
+    def test_real_vdso_makefile_has_the_reproduced_prefix_bug(self):
+        source = subprocess.check_output(
+            ["git", "-C", SOURCE, "show", "HEAD:arch/arm64/kernel/vdso32/Makefile"]).decode()
+        fixed = target.compat_assembler(source)
+        self.assertNotEqual(source, fixed)
+        self.assertIn("-no-integrated-as", fixed)
+        self.assertIn("--target=$(notdir $(CROSS_COMPILE_COMPAT:%-=%))", fixed)
+
     def test_seven_native_calls_match_pristine_official_9r(self):
         target.identity(Path(SOURCE), target.KERNEL)
         module = target.helpers(Path(LEGACY))

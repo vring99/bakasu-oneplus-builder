@@ -42,6 +42,14 @@ def helpers(path):
     return module
 
 
+def compat_assembler(source):
+    old = "CC_COMPAT_CLANG_FLAGS += --prefix=$(COMPAT_GCC_TOOLCHAIN_DIR)\n"
+    new = "CC_COMPAT_CLANG_FLAGS += --prefix=$(COMPAT_GCC_TOOLCHAIN_DIR)$(notdir $(CROSS_COMPILE_COMPAT))\n"
+    if new in source and old not in source:
+        return source
+    return once(source, old, new)
+
+
 def adapt_patch(raw):
     if hashlib.sha256(raw).hexdigest() != PATCH_SHA:
         raise ValueError("Unexpected pinned SUSFS patch")
@@ -96,6 +104,9 @@ def verify(kernel, legacy):
         raise ValueError("Native filename API remains private")
     if "inotify_mark_user_mask(" in (kernel / "fs/notify/fdinfo.c").read_text(encoding="utf-8"):
         raise ValueError("Unsupported vendor inotify ABI")
+    vdso = (kernel / "arch/arm64/kernel/vdso32/Makefile").read_text(encoding="utf-8")
+    if compat_assembler(vdso) != vdso:
+        raise ValueError("Compat vDSO still selects an unprefixed assembler")
     print("ONEPLUS9R_NATIVE_SUSFS=PASS Pro=35345 SUSFS=v2.4.0")
 
 
@@ -103,6 +114,8 @@ def integrate(kernel, reference, legacy):
     identity(kernel, KERNEL)
     identity(reference, REFERENCE)
     module = helpers(legacy)
+    vdso = kernel / "arch/arm64/kernel/vdso32/Makefile"
+    vdso.write_bytes(compat_assembler(vdso.read_text(encoding="utf-8")).encode())
     if (kernel / "include/linux/susfs.h").exists():
         verify(kernel, legacy)
         return

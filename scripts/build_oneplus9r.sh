@@ -9,6 +9,11 @@ set -euo pipefail
 builder="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$TOOLCHAIN_ROOT/bin:$PATH"
 export BRAND_SHOW_FLAG=oneplus
+command -v arm-linux-gnueabi-as
+arm-linux-gnueabi-as --version | head -n 1
+compat_driver="$(clang --target=arm-linux-gnueabi --prefix="$TOOLCHAIN_ROOT/bin/arm-linux-gnueabi-" \
+    -no-integrated-as -### -c -x assembler /dev/null -o /dev/null 2>&1)"
+grep -F 'arm-linux-gnueabi-as' <<< "$compat_driver"
 cd "$KERNEL_ROOT"
 grep -Fx 'KSU_VERSION := 35345' KernelSU/kernel/Kbuild
 grep -Fx '4.3.0' KernelSU/kernel/VERSION

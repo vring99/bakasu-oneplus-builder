@@ -77,3 +77,19 @@ unconfigured gitlinks or persist a GitHub token. The paired official vendor
 source still supplies the complete techpack trees. No source pin, native Pro,
 SUSFS behavior, warning policy, or full matrix changed. A replacement run must
 use the repaired builder commit, not rerun the original workflow snapshot.
+
+## Compat vDSO assembler repair
+
+Replacement run 47841446024 passed source checkout, all seven 9R host tests,
+native Pro/SUSFS integration and the native policy fixtures. Its first compiler
+error was in arch/arm64/kernel/vdso32: proton-clang/bin/as rejected -EL. The
+official Makefile supplied --prefix with only the toolchain directory, unlike
+the main Makefile which also appends the cross-toolchain triplet. Clang selected
+the unprefixed assembler instead of arm-linux-gnueabi-as.
+
+The preparation step now appends $(notdir $(CROSS_COMPILE_COMPAT)) to that
+single prefix assignment. The explicit ARM target, external assembler and all
+compat-vDSO/configuration checks remain enabled. A real pinned-source regression
+and an idempotence/rejection test cover this correction. CI also checks Clang's
+-### assembler selection without executing a compilation before the actual
+kernel build. No global warning suppression or Pro runtime changes were made.
