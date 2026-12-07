@@ -186,7 +186,7 @@ def check_config(text):
     required = config_values((ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8"))
     required.update({"CONFIG_" + name: "y" for name in
                      ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
-                      "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS", "MODULE_SIG_FORCE")})
+                      "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS")})
     errors = [f"{key}: expected {value}, got {values.get(key, 'n')}"
               for key, value in required.items() if values.get(key, "n") != value]
     if errors:
@@ -213,6 +213,7 @@ def package(kernel, template, legacy, dist):
         "device_source_target": "OnePlus9R LE2100", "version": 35345, "version_name": "4.3.0",
         "kernel": "4.19.157", "kernel_release": RELEASE, "kernel_commit": KERNEL,
         "vendor_commit": VENDOR, "pro_commit": PRO, "susfs": "v2.4.0", "anykernel_commit": AK3,
+        "module_sig_force": False, "module_modversions": True,
         "kernel_sha256": hashlib.sha256(image).hexdigest(), "boot_layout": "single boot, header v2",
         "device_boot_tested": False, "vendor_module_compatibility": "not_verified",
     }, indent=2) + "\n").encode()

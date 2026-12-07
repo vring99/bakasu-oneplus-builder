@@ -41,9 +41,12 @@ was performed or newly authorized.
 
 ## Integration and validation boundaries
 
-The original vendor/kona-perf_defconfig remains the base. Only the explicit
-Pro/SUSFS fragment is merged; module signature enforcement and symbol versions
-are not disabled to force acceptance of unknown modules. The official vendor
+The original vendor/kona-perf_defconfig remains the base. The explicit
+Pro/SUSFS fragment is merged. At the user's subsequent explicit request,
+MODULE_SIG_FORCE is disabled while MODULE_SIG and MODVERSIONS remain enabled.
+Unknown signing keys no longer cause forced rejection, but malformed signatures
+and ABI mismatches are not bypassed. AVB, SELinux and Pro manager signature
+identity are unchanged. The official vendor
 tree is restored at its expected relative paths, including display/camera/video.
 
 The exact normalized SUSFS patch is hash-pinned. Its namespace and task_mmu
@@ -58,7 +61,7 @@ MTK/Snapdragon matrices, other targets and the primary dirty worktrees are not
 modified. Kernel/C compilation is GitHub-only. Host source-shape checks and
 CI success are not boot acceptance or vendor-module ABI/signature proof.
 The resulting AK3 is a build candidate until real-device validation; original
-vendor module CRCs and trusted signing keys must be checked before declaring
+vendor module CRCs must be checked before declaring
 WLAN/audio compatible. No OSS publication or device flashing is part of this
 compile-only request.
 

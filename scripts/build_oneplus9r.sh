@@ -51,7 +51,8 @@ if [ -s out/Module.symvers ]; then cp out/Module.symvers "$DIST_ROOT/Module.symv
   git -C "$ANYKERNEL_ROOT" rev-parse HEAD
   printf 'Toolchain: '
   git -C "$TOOLCHAIN_ROOT" rev-parse HEAD
-  printf 'Device flash/boot acceptance: not performed\nVendor module CRC/signing compatibility: not verified\n'
+  printf 'Module signature policy: CONFIG_MODULE_SIG=y, CONFIG_MODULE_SIG_FORCE=n (user requested)\n'
+  printf 'Device flash/boot acceptance: not performed\nVendor module CRC compatibility: not verified\n'
   clang --version
 } > "$DIST_ROOT/build-info.txt"
 git -C KernelSU diff --exit-code HEAD -- kernel

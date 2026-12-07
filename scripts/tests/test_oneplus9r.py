@@ -28,7 +28,7 @@ class ContractTests(unittest.TestCase):
     def valid_config(self):
         fragment = (ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8")
         hardware = ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
-                    "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS", "MODULE_SIG_FORCE")
+                    "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS")
         return fragment + "".join(f"CONFIG_{name}=y\n" for name in hardware)
 
     def test_workflow_is_one_device_with_fixed_official_sources(self):
@@ -51,12 +51,14 @@ class ContractTests(unittest.TestCase):
         self.assertIn("--file fs/susfs.c --check", commands)
         self.assertNotIn("selinux_hide_susfs.c", commands)
 
-    def test_config_preserves_modversions_signing_and_hardware(self):
+    def test_config_preserves_modversions_but_disables_forced_signatures(self):
         valid = self.valid_config()
         target.check_config(valid)
-        for name in ("KSU_SUSFS", "MODVERSIONS", "MODULE_SIG_FORCE", "TOUCHPANEL_OPLUS", "CNSS2"):
+        for name in ("KSU_SUSFS", "MODVERSIONS", "MODULE_SIG", "TOUCHPANEL_OPLUS", "CNSS2"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 target.check_config(valid.replace(f"CONFIG_{name}=y", f"# CONFIG_{name} is not set"))
+        with self.assertRaises(ValueError):
+            target.check_config(valid.replace("# CONFIG_MODULE_SIG_FORCE is not set", "CONFIG_MODULE_SIG_FORCE=y"))
 
     def test_installer_matches_observed_single_boot_layout(self):
         source = (ROOT / "packaging/oneplus9r/anykernel.sh").read_text()
@@ -130,6 +132,8 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(metadata["kernel_release"], target.RELEASE)
                 self.assertEqual(metadata["vendor_module_compatibility"], "not_verified")
                 self.assertFalse(metadata["device_boot_tested"])
+                self.assertFalse(metadata["module_sig_force"])
+                self.assertTrue(metadata["module_modversions"])
                 self.assertFalse({"dtb", "dtbo", "boot.img", "vendor_boot.img"} & set(archive.namelist()))
                 for line in archive.read("payload.sha256").decode().splitlines():
                     digest, name = line.split("  ", 1)
