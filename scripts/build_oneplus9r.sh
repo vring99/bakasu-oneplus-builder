@@ -10,15 +10,21 @@ builder="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$TOOLCHAIN_ROOT/bin:$PATH"
 export BRAND_SHOW_FLAG=oneplus
 command -v arm-linux-gnueabi-as
+command -v ld.lld llvm-ar llvm-nm llvm-objcopy
+ld.lld --version
 arm-linux-gnueabi-as --version | head -n 1
 compat_driver="$(clang --target=arm-linux-gnueabi --prefix="$TOOLCHAIN_ROOT/bin/arm-linux-gnueabi-" \
     -no-integrated-as -### -c -x assembler /dev/null -o /dev/null 2>&1)"
 grep -F 'arm-linux-gnueabi-as' <<< "$compat_driver"
 cd "$KERNEL_ROOT"
+feature_environment="$(python3 "$builder/scripts/oneplus9r.py" environment --kernel "$KERNEL_ROOT")"
+eval "$feature_environment"
+printf 'ONEPLUS9R_OFFICIAL_ENV=PASS UFSPLUS=%s ADFR_KERNEL=%s PROCESS_RECLAIM=%s\n' \
+    "$OPLUS_FEATURE_UFSPLUS" "$OPLUS_FEATURE_ADFR_KERNEL" "$OPLUS_FEATURE_PROCESS_RECLAIM"
 python3 "$builder/scripts/oneplus9r.py" vendor --kernel "$KERNEL_ROOT"
 grep -Fx 'KSU_VERSION := 35345' KernelSU/kernel/Kbuild
 grep -Fx '4.3.0' KernelSU/kernel/VERSION
-args=(ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+args=(ARCH=arm64 SUBARCH=arm64 O=out LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
       LOCALVERSION=+ CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
       CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
 make "${args[@]}" vendor/kona-perf_defconfig

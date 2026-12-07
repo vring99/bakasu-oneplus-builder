@@ -70,6 +70,12 @@ The official uboot log worker is corrected to the `kthread_run` callback ABI,
 body and call are retained, and the directory is compiled before the full Image.
 Strict prototype warnings remain enabled.
 
+The generated, pinned `oplus_native_features.mk` values are validated and
+exported to every recursive make, preserving official UFS, reclaim, display ADFR
+and router-boost implementations rather than substituting stubs. The build uses
+`LLVM=1`, as specified by the official `build.config.common`; module version
+checking and relocation configuration are not disabled to bypass linker errors.
+
 ## Initial CI checkout failure
 
 Run 47840932300 at builder 84412796f93edd7d756bb30522cec7082a5f9109

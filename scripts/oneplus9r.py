@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import zipfile
@@ -182,6 +183,23 @@ def config_values(text):
     return values
 
 
+def native_environment(text):
+    values = {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([A-Z][A-Z0-9_]*)=([^\x00]*)", line)
+        if not match or match[1] in values:
+            raise ValueError("Unexpected official native feature assignment")
+        values[match[1]] = match[2]
+    names = values.get("OPLUS_NATIVE_FEATURE_SET", "").split()
+    if not names or any(name not in values for name in names):
+        raise ValueError("Incomplete official native feature set")
+    if values.get("TARGET_PRODUCT") != "kona":
+        raise ValueError("Official feature set is not the fixed kona target")
+    return {name: values[name] for name in ["OPLUS_NATIVE_FEATURE_SET", *names]}
+
+
 def check_config(text):
     values = config_values(text)
     required = config_values((ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8"))
@@ -238,7 +256,7 @@ def package(kernel, template, legacy, dist):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("integrate", "check", "vendor", "config", "package"))
+    parser.add_argument("command", choices=("integrate", "check", "vendor", "environment", "config", "package"))
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--legacy", type=Path)
@@ -253,5 +271,10 @@ if __name__ == "__main__":
         check_config((args.kernel / "out/.config").read_text(encoding="utf-8"))
     elif args.command == "vendor":
         prepare_vendor(args.kernel)
+    elif args.command == "environment":
+        identity(args.kernel, KERNEL)
+        values = native_environment((args.kernel / "oplus_native_features.mk").read_text(encoding="utf-8"))
+        for name, value in values.items():
+            print(f"export {name}={shlex.quote(value)}")
     else:
         print(package(args.kernel, args.ak3, args.legacy, args.dist))

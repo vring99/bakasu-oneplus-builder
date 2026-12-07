@@ -110,6 +110,21 @@ class ContractTests(unittest.TestCase):
         build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
         self.assertIn("drivers/soc/oplus/system/uboot_log/", build)
 
+    def test_official_feature_variables_are_exported_to_recursive_make(self):
+        text = ("# generated\nOPLUS_NATIVE_FEATURE_SET=OPLUS_FEATURE_UFSPLUS TARGET_PRODUCT\n"
+                "OPLUS_FEATURE_UFSPLUS=yes\nTARGET_PRODUCT=kona\n")
+        values = target.native_environment(text)
+        self.assertEqual(values["OPLUS_FEATURE_UFSPLUS"], "yes")
+        self.assertEqual(values["TARGET_PRODUCT"], "kona")
+        for invalid in (text.replace("TARGET_PRODUCT=kona", "TARGET_PRODUCT=other"),
+                        text.replace("OPLUS_FEATURE_UFSPLUS=yes\n", ""),
+                        text + "include another.mk\n"):
+            with self.subTest(text=invalid), self.assertRaises(ValueError):
+                target.native_environment(invalid)
+        build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
+        self.assertIn('oneplus9r.py" environment', build)
+        self.assertIn("LLVM=1", build)
+
     def test_package_has_real_version_checks_and_full_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -151,6 +166,15 @@ class ContractTests(unittest.TestCase):
 
 @unittest.skipUnless(SOURCE and LEGACY and REFERENCE, "Pinned real source snapshots not supplied")
 class RealSourceTests(unittest.TestCase):
+    def test_pinned_official_feature_values_cover_failed_link_symbols(self):
+        text = subprocess.check_output(["git", "-C", SOURCE, "show", "HEAD:oplus_native_features.mk"]).decode()
+        values = target.native_environment(text)
+        for name in ("UFSPLUS", "UFS_SHOW_LATENCY", "PADL_STATISTICS", "PROCESS_RECLAIM",
+                     "MEMLEAK_DETECT", "ADFR_KERNEL", "WIFI_ROUTERBOOST"):
+            self.assertEqual(values["OPLUS_FEATURE_" + name], "yes")
+        config = subprocess.check_output(["git", "-C", SOURCE, "show", "HEAD:build.config.common"]).decode()
+        self.assertIn("LLVM=1", config)
+
     @unittest.skipUnless(VENDOR, "Pinned official vendor source not supplied")
     def test_real_vendor_prototypes_match_the_compiler_errors(self):
         target.identity(Path(VENDOR), target.VENDOR)
