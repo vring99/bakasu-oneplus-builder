@@ -21,8 +21,9 @@ AK3 = "41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
 RELEASE = "4.19.157-perf+"
 PACKAGE = "35345-OnePlus9R-4.19.157-bakasupro-SUSFS-AnyKernel3.zip"
 VENDOR_PROTOTYPES = {
-    "techpack/display/oplus/oplus_display_panel.c": "void __exit oplus_display_panel_exit",
-    "drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c": "bool tp_boot_mode_normal",
+    "techpack/display/oplus/oplus_display_panel.c": ("void __exit oplus_display_panel_exit", "void"),
+    "drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c": ("bool tp_boot_mode_normal", "void"),
+    "drivers/soc/oplus/system/uboot_log/uboot_log.c": ("int ubootback_thread_fn", "void *data"),
 }
 
 
@@ -64,8 +65,8 @@ def vendor_fdinfo(source):
     return once(source, old, "\t\tmask = mark->mask & IN_ALL_EVENTS;\n")
 
 
-def strict_prototype(source, signature):
-    old, new = signature + "()", signature + "(void)"
+def strict_prototype(source, signature, parameters="void"):
+    old, new = signature + "()", signature + "(" + parameters + ")"
     if new in source and old not in source:
         return source
     return once(source, old, new)
@@ -73,9 +74,9 @@ def strict_prototype(source, signature):
 
 def prepare_vendor(kernel):
     identity(kernel, KERNEL)
-    for name, signature in VENDOR_PROTOTYPES.items():
+    for name, (signature, parameters) in VENDOR_PROTOTYPES.items():
         path = kernel / name
-        path.write_bytes(strict_prototype(path.read_bytes().decode("utf-8"), signature).encode())
+        path.write_bytes(strict_prototype(path.read_bytes().decode("utf-8"), signature, parameters).encode())
     print("ONEPLUS9R_VENDOR_PROTOTYPES=PASS strict_checks=enabled")
 
 

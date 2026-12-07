@@ -65,6 +65,11 @@ vendor module CRCs must be checked before declaring
 WLAN/audio compatible. No OSS publication or device flashing is part of this
 compile-only request.
 
+The official uboot log worker is corrected to the `kthread_run` callback ABI,
+`int ubootback_thread_fn(void *data)`. Only its declaration changes; the worker
+body and call are retained, and the directory is compiled before the full Image.
+Strict prototype warnings remain enabled.
+
 ## Initial CI checkout failure
 
 Run 47840932300 at builder 84412796f93edd7d756bb30522cec7082a5f9109

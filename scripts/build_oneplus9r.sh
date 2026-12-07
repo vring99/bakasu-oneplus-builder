@@ -30,7 +30,8 @@ test "$release" = '4.19.157-perf+'
 printf 'ONEPLUS9R_KERNEL_RELEASE=%s\n' "$release"
 make "${args[@]}" -j"$(nproc)" fs/notify/fdinfo.o fs/susfs.o fs/exec.o fs/open.o fs/stat.o \
     fs/read_write.o kernel/sys.o kernel/reboot.o drivers/input/input.o
-make "${args[@]}" -j"$(nproc)" techpack/display/ drivers/input/touchscreen/oplus_touchscreen/
+make "${args[@]}" -j"$(nproc)" techpack/display/ drivers/input/touchscreen/oplus_touchscreen/ \
+    drivers/soc/oplus/system/uboot_log/
 make "${args[@]}" -j"$(nproc)" Image
 test -s out/vmlinux
 grep -Eq ' [tT] ksu_handle_sys_reboot$' out/System.map

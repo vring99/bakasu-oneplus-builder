@@ -92,14 +92,23 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(target.vendor_fdinfo(result), result)
 
     def test_strict_prototype_fix_does_not_disable_warnings(self):
-        for signature in target.VENDOR_PROTOTYPES.values():
+        for signature, parameters in target.VENDOR_PROTOTYPES.values():
             original = signature + "()\n{\n\treturn;\n}\n"
-            result = target.strict_prototype(original, signature)
-            self.assertEqual(result, signature + "(void)\n{\n\treturn;\n}\n")
-            self.assertEqual(target.strict_prototype(result, signature), result)
+            result = target.strict_prototype(original, signature, parameters)
+            self.assertEqual(result, signature + "(" + parameters + ")\n{\n\treturn;\n}\n")
+            self.assertEqual(target.strict_prototype(result, signature, parameters), result)
         build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
         self.assertNotIn("-Wno-strict-prototypes", build)
         self.assertIn("techpack/display/ drivers/input/touchscreen/oplus_touchscreen/", build)
+
+    def test_kernel_thread_callback_matches_kthread_abi(self):
+        source = ("int ubootback_thread_fn()\r\n{\r\n\treturn 0;\r\n}\r\n"
+                  'ubootback_thread = kthread_run(ubootback_thread_fn, NULL, "ubootback_thread");\r\n')
+        fixed = target.strict_prototype(source, "int ubootback_thread_fn", "void *data")
+        self.assertEqual(fixed, source.replace("ubootback_thread_fn()", "ubootback_thread_fn(void *data)"))
+        self.assertEqual(target.strict_prototype(fixed, "int ubootback_thread_fn", "void *data"), fixed)
+        build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
+        self.assertIn("drivers/soc/oplus/system/uboot_log/", build)
 
     def test_package_has_real_version_checks_and_full_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -145,13 +154,19 @@ class RealSourceTests(unittest.TestCase):
     @unittest.skipUnless(VENDOR, "Pinned official vendor source not supplied")
     def test_real_vendor_prototypes_match_the_compiler_errors(self):
         target.identity(Path(VENDOR), target.VENDOR)
-        for path, signature in target.VENDOR_PROTOTYPES.items():
-            name = ("kernel/msm-4.19/" + path if path.startswith("techpack/") else
-                    "vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common_driver.c")
+        for path, (signature, parameters) in target.VENDOR_PROTOTYPES.items():
+            if path.startswith("techpack/"):
+                name = "kernel/msm-4.19/" + path
+            elif path.startswith("drivers/soc/oplus/"):
+                name = "vendor/oplus/kernel/" + path.removeprefix("drivers/soc/oplus/")
+            else:
+                name = "vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common_driver.c"
             source = subprocess.check_output(["git", "-C", VENDOR, "show", "HEAD:" + name]).decode()
-            fixed = target.strict_prototype(source, signature)
+            fixed = target.strict_prototype(source, signature, parameters)
             self.assertNotEqual(fixed, source)
-            self.assertIn(signature + "(void)", fixed)
+            self.assertIn(signature + "(" + parameters + ")", fixed)
+            if "uboot_log" in path:
+                self.assertIn("kthread_run(ubootback_thread_fn, NULL,", fixed)
 
     def test_real_vdso_makefile_has_the_reproduced_prefix_bug(self):
         source = subprocess.check_output(
