@@ -37,10 +37,15 @@ class ContractTests(unittest.TestCase):
         steps = workflow["jobs"]["build-oneplus9r"]["steps"]
         refs = {step["with"]["repository"]: step["with"]["ref"] for step in steps
                 if "repository" in step.get("with", {})}
-        self.assertEqual(refs["OnePlusOSS/android_kernel_oneplus_sm8250"], target.KERNEL)
-        self.assertEqual(refs["OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250"], target.VENDOR)
         self.assertEqual(refs["vring99/bakasu-gki-builder"], target.LEGACY)
         commands = "\n".join(step.get("run", "") for step in steps)
+        for name, revision in (("Check out fixed official OnePlus 9R Android 14 kernel", target.KERNEL),
+                               ("Check out matching official vendor drivers and device trees", target.VENDOR)):
+            step = next(step for step in steps if step["name"] == name)
+            self.assertNotIn("uses", step)
+            self.assertIn("fetch --no-tags --depth=1 origin " + revision, step["run"])
+            self.assertIn("checkout --detach FETCH_HEAD", step["run"])
+            self.assertNotIn("submodule foreach", step["run"])
         self.assertIn(target.PRO, commands)
         self.assertIn("--file fs/susfs.c --check", commands)
         self.assertNotIn("selinux_hide_susfs.c", commands)

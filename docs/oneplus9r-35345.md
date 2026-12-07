@@ -61,3 +61,19 @@ The resulting AK3 is a build candidate until real-device validation; original
 vendor module CRCs and trusted signing keys must be checked before declaring
 WLAN/audio compatible. No OSS publication or device flashing is part of this
 compile-only request.
+
+## Initial CI checkout failure
+
+Run 47840932300 at builder 84412796f93edd7d756bb30522cec7082a5f9109
+failed before integration or kernel compilation. The fixed official kernel
+was fetched and checked out successfully. actions/checkout then ran its
+credential-removal submodule traversal and failed with: No url found for
+submodule path 'techpack/camera' in .gitmodules. The upstream tree has three
+techpack gitlinks but no matching .gitmodules URLs.
+
+Both official source checkouts now use anonymous HTTPS git fetch at the same
+fixed commits and explicit HEAD verification. They do not recurse into those
+unconfigured gitlinks or persist a GitHub token. The paired official vendor
+source still supplies the complete techpack trees. No source pin, native Pro,
+SUSFS behavior, warning policy, or full matrix changed. A replacement run must
+use the repaired builder commit, not rerun the original workflow snapshot.
