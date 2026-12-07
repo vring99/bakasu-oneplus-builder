@@ -78,6 +78,16 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             target.compat_assembler("unexpected Makefile")
 
+    def test_fdinfo_declaration_precedes_the_susfs_goto_label(self):
+        original = ("{\n\tstruct inotify_inode_mark *inode_mark;\n\tstruct inode *inode;\n"
+                    "\tif (inode) {\norig_flow:\n#endif\n"
+                    "\t\tu32 mask = mark->mask & IN_ALL_EVENTS;\n\t}\n}\n")
+        result = target.vendor_fdinfo(original)
+        self.assertLess(result.index("u32 mask;"), result.index("orig_flow:"))
+        self.assertNotIn("u32 mask =", result)
+        self.assertIn("mask = mark->mask & IN_ALL_EVENTS;", result)
+        self.assertEqual(target.vendor_fdinfo(result), result)
+
     def test_package_has_real_version_checks_and_full_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -156,8 +166,11 @@ class RealSourceTests(unittest.TestCase):
             self.assertIn("#ifdef CONFIG_OPLUS_SECURE_GUARD", namespace)
             self.assertIn("susfs_alloc_unshare_ksu_vfsmnt", namespace)
             fdinfo = (root / "fs/notify/fdinfo.c").read_text(encoding="utf-8")
+            fdinfo = target.vendor_fdinfo(fdinfo)
             self.assertIn("mask, mark->ignored_mask);", fdinfo)
             self.assertNotIn("inotify_mark_user_mask(", fdinfo)
+            self.assertLess(fdinfo.index("u32 mask;"), fdinfo.index("orig_flow:"))
+            self.assertNotIn("u32 mask =", fdinfo)
 
 
 if __name__ == "__main__":

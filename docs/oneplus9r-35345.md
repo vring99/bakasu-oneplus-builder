@@ -93,3 +93,13 @@ compat-vDSO/configuration checks remain enabled. A real pinned-source regression
 and an idempotence/rejection test cover this correction. CI also checks Clang's
 -### assembler selection without executing a compilation before the actual
 kernel build. No global warning suppression or Pro runtime changes were made.
+
+## Vendor fdinfo declaration repair
+
+Run 47842412336 passed compat-vDSO compilation and failed at fdinfo.c:169.
+The newly ported SUSFS goto label preceded the vendor's u32 mask declaration,
+which is not a C statement in the old kernel dialect. This was an integration
+error in this builder, not a network failure or Pro runtime failure. The mask
+declaration now precedes all statements in inotify_fdinfo; the original mask
+assignment and ignored_mask output are retained. A focused regression and the
+complete patched-real-source test enforce declaration ordering and idempotence.

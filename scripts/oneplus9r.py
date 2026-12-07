@@ -50,6 +50,16 @@ def compat_assembler(source):
     return once(source, old, new)
 
 
+def vendor_fdinfo(source):
+    declaration = "\tu32 mask;\n"
+    old = "\t\tu32 mask = mark->mask & IN_ALL_EVENTS;\n"
+    if declaration in source and old not in source:
+        return source
+    anchor = "\tstruct inotify_inode_mark *inode_mark;\n\tstruct inode *inode;\n"
+    source = once(source, anchor, anchor + declaration)
+    return once(source, old, "\t\tmask = mark->mask & IN_ALL_EVENTS;\n")
+
+
 def adapt_patch(raw):
     if hashlib.sha256(raw).hexdigest() != PATCH_SHA:
         raise ValueError("Unexpected pinned SUSFS patch")
@@ -102,8 +112,11 @@ def verify(kernel, legacy):
         raise ValueError("Wrong SUSFS version")
     if "static int filename_lookup(" in (kernel / "fs/namei.c").read_text(encoding="utf-8"):
         raise ValueError("Native filename API remains private")
-    if "inotify_mark_user_mask(" in (kernel / "fs/notify/fdinfo.c").read_text(encoding="utf-8"):
+    fdinfo = (kernel / "fs/notify/fdinfo.c").read_text(encoding="utf-8")
+    if "inotify_mark_user_mask(" in fdinfo:
         raise ValueError("Unsupported vendor inotify ABI")
+    if vendor_fdinfo(fdinfo) != fdinfo:
+        raise ValueError("Vendor fdinfo declaration still follows the SUSFS label")
     vdso = (kernel / "arch/arm64/kernel/vdso32/Makefile").read_text(encoding="utf-8")
     if compat_assembler(vdso) != vdso:
         raise ValueError("Compat vDSO still selects an unprefixed assembler")
@@ -117,6 +130,8 @@ def integrate(kernel, reference, legacy):
     vdso = kernel / "arch/arm64/kernel/vdso32/Makefile"
     vdso.write_bytes(compat_assembler(vdso.read_text(encoding="utf-8")).encode())
     if (kernel / "include/linux/susfs.h").exists():
+        fdinfo = kernel / "fs/notify/fdinfo.c"
+        fdinfo.write_bytes(vendor_fdinfo(fdinfo.read_text(encoding="utf-8")).encode())
         verify(kernel, legacy)
         return
     for name in module.HOOKS:
@@ -126,6 +141,8 @@ def integrate(kernel, reference, legacy):
     command = ["git", "-C", str(kernel), "apply", "--recount", "--ignore-space-change", "--ignore-whitespace"]
     subprocess.run([*command, "--check", "-"], input=patch, check=True)
     subprocess.run([*command, "-"], input=patch, check=True)
+    fdinfo = kernel / "fs/notify/fdinfo.c"
+    fdinfo.write_bytes(vendor_fdinfo(fdinfo.read_text(encoding="utf-8")).encode())
     for name in module.HOOKS:
         path = kernel / name
         path.write_bytes(module.native_hooks(name, path.read_text(encoding="utf-8")).encode())
