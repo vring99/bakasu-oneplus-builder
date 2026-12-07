@@ -103,3 +103,21 @@ error in this builder, not a network failure or Pro runtime failure. The mask
 declaration now precedes all statements in inotify_fdinfo; the original mask
 assignment and ignored_mask output are retained. A focused regression and the
 complete patched-real-source test enforce declaration ordering and idempotence.
+
+## Strict vendor prototype repair
+
+Run 47843350983 passed the early Pro/SUSFS objects and built the Pro archive.
+Full compilation reported two -Werror=strict-prototypes errors in the official
+vendor source: oplus_display_panel_exit() and tp_boot_mode_normal(). Only these
+two no-argument definitions are normalized to (void), with real pinned-vendor
+source tests. Strict warnings remain enabled. Display and touch directories are
+compiled before the final Image target using the same output tree, so their
+objects are reused rather than compiled twice.
+
+The device subsequently reconnected. Its full config and three actual signed
+vendor modules were copied read-only for later CRC/key compatibility analysis.
+At the user's separate request, its current boot was backed up on-device to
+Download/OnePlus9R-LE2100-boot-current-20261207-224152-29866.img (100663296 bytes).
+Partition and file SHA-256 both equal
+c770b449cbff9ad56a4695c9ae48af5aa3d89fd2a3d98b5a1b34982ebd55a6f9.
+The independent sidecar check passed. No flash or reboot was performed.

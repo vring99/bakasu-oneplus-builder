@@ -15,6 +15,7 @@ compat_driver="$(clang --target=arm-linux-gnueabi --prefix="$TOOLCHAIN_ROOT/bin/
     -no-integrated-as -### -c -x assembler /dev/null -o /dev/null 2>&1)"
 grep -F 'arm-linux-gnueabi-as' <<< "$compat_driver"
 cd "$KERNEL_ROOT"
+python3 "$builder/scripts/oneplus9r.py" vendor --kernel "$KERNEL_ROOT"
 grep -Fx 'KSU_VERSION := 35345' KernelSU/kernel/Kbuild
 grep -Fx '4.3.0' KernelSU/kernel/VERSION
 args=(ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
@@ -29,6 +30,7 @@ test "$release" = '4.19.157-perf+'
 printf 'ONEPLUS9R_KERNEL_RELEASE=%s\n' "$release"
 make "${args[@]}" -j"$(nproc)" fs/notify/fdinfo.o fs/susfs.o fs/exec.o fs/open.o fs/stat.o \
     fs/read_write.o kernel/sys.o kernel/reboot.o drivers/input/input.o
+make "${args[@]}" -j"$(nproc)" techpack/display/ drivers/input/touchscreen/oplus_touchscreen/
 make "${args[@]}" -j"$(nproc)" Image
 test -s out/vmlinux
 grep -Eq ' [tT] ksu_handle_sys_reboot$' out/System.map

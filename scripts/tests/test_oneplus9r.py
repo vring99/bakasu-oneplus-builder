@@ -21,6 +21,7 @@ import oneplus9r as target
 SOURCE = os.environ.get("ONEPLUS9R_TEST_SOURCE")
 LEGACY = os.environ.get("ONEPLUS9R_TEST_LEGACY")
 REFERENCE = os.environ.get("ONEPLUS9R_TEST_REFERENCE")
+VENDOR = os.environ.get("ONEPLUS9R_TEST_VENDOR")
 
 
 class ContractTests(unittest.TestCase):
@@ -88,6 +89,16 @@ class ContractTests(unittest.TestCase):
         self.assertIn("mask = mark->mask & IN_ALL_EVENTS;", result)
         self.assertEqual(target.vendor_fdinfo(result), result)
 
+    def test_strict_prototype_fix_does_not_disable_warnings(self):
+        for signature in target.VENDOR_PROTOTYPES.values():
+            original = signature + "()\n{\n\treturn;\n}\n"
+            result = target.strict_prototype(original, signature)
+            self.assertEqual(result, signature + "(void)\n{\n\treturn;\n}\n")
+            self.assertEqual(target.strict_prototype(result, signature), result)
+        build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
+        self.assertNotIn("-Wno-strict-prototypes", build)
+        self.assertIn("techpack/display/ drivers/input/touchscreen/oplus_touchscreen/", build)
+
     def test_package_has_real_version_checks_and_full_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -127,6 +138,17 @@ class ContractTests(unittest.TestCase):
 
 @unittest.skipUnless(SOURCE and LEGACY and REFERENCE, "Pinned real source snapshots not supplied")
 class RealSourceTests(unittest.TestCase):
+    @unittest.skipUnless(VENDOR, "Pinned official vendor source not supplied")
+    def test_real_vendor_prototypes_match_the_compiler_errors(self):
+        target.identity(Path(VENDOR), target.VENDOR)
+        for path, signature in target.VENDOR_PROTOTYPES.items():
+            name = ("kernel/msm-4.19/" + path if path.startswith("techpack/") else
+                    "vendor/oplus/kernel/touchpanel/oplus_touchscreen/touchpanel_common_driver.c")
+            source = subprocess.check_output(["git", "-C", VENDOR, "show", "HEAD:" + name]).decode()
+            fixed = target.strict_prototype(source, signature)
+            self.assertNotEqual(fixed, source)
+            self.assertIn(signature + "(void)\n", fixed)
+
     def test_real_vdso_makefile_has_the_reproduced_prefix_bug(self):
         source = subprocess.check_output(
             ["git", "-C", SOURCE, "show", "HEAD:arch/arm64/kernel/vdso32/Makefile"]).decode()

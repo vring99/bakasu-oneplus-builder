@@ -20,6 +20,10 @@ PATCH_SHA = "0b0b1f5ce1b4a9ea2fb801e619a13ebc4097f1d42deed7205376b74040bc47fd"
 AK3 = "41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
 RELEASE = "4.19.157-perf+"
 PACKAGE = "35345-OnePlus9R-4.19.157-bakasupro-SUSFS-AnyKernel3.zip"
+VENDOR_PROTOTYPES = {
+    "techpack/display/oplus/oplus_display_panel.c": "void __exit oplus_display_panel_exit",
+    "drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c": "bool tp_boot_mode_normal",
+}
 
 
 def identity(path, expected):
@@ -58,6 +62,21 @@ def vendor_fdinfo(source):
     anchor = "\tstruct inotify_inode_mark *inode_mark;\n\tstruct inode *inode;\n"
     source = once(source, anchor, anchor + declaration)
     return once(source, old, "\t\tmask = mark->mask & IN_ALL_EVENTS;\n")
+
+
+def strict_prototype(source, signature):
+    old, new = signature + "()\n", signature + "(void)\n"
+    if new in source and old not in source:
+        return source
+    return once(source, old, new)
+
+
+def prepare_vendor(kernel):
+    identity(kernel, KERNEL)
+    for name, signature in VENDOR_PROTOTYPES.items():
+        path = kernel / name
+        path.write_bytes(strict_prototype(path.read_text(encoding="utf-8"), signature).encode())
+    print("ONEPLUS9R_VENDOR_PROTOTYPES=PASS strict_checks=enabled")
 
 
 def adapt_patch(raw):
@@ -217,7 +236,7 @@ def package(kernel, template, legacy, dist):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("integrate", "check", "config", "package"))
+    parser.add_argument("command", choices=("integrate", "check", "vendor", "config", "package"))
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--legacy", type=Path)
@@ -230,5 +249,7 @@ if __name__ == "__main__":
         verify(args.kernel, args.legacy)
     elif args.command == "config":
         check_config((args.kernel / "out/.config").read_text(encoding="utf-8"))
+    elif args.command == "vendor":
+        prepare_vendor(args.kernel)
     else:
         print(package(args.kernel, args.ak3, args.legacy, args.dist))

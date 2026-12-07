@@ -98,6 +98,7 @@ jobs:
           ONEPLUS9R_TEST_SOURCE: ${{ env.KERNEL_ROOT }}
           ONEPLUS9R_TEST_LEGACY: ${{ env.LEGACY_ROOT }}
           ONEPLUS9R_TEST_REFERENCE: ${{ github.workspace }}/susfs-reference
+          ONEPLUS9R_TEST_VENDOR: ${{ env.VENDOR_ROOT }}
         run: python3 -m unittest discover -s builder/scripts/tests -p test_oneplus9r.py -v
       - name: Integrate native Pro 35345 and complete SUSFS 2.4
         env:
