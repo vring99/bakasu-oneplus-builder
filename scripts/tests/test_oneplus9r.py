@@ -125,6 +125,14 @@ class ContractTests(unittest.TestCase):
         self.assertIn('oneplus9r.py" environment', build)
         self.assertIn("LLVM=1", build)
 
+    def test_gsi_export_crc_is_checked_before_full_image(self):
+        build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
+        self.assertIn("KBUILD_SYMTYPES=1", build)
+        self.assertIn("scripts/genksyms/genksyms -w", build)
+        self.assertIn("__crc_gsi_write_channel_scratch", build)
+        self.assertLess(build.index("__crc_gsi_write_channel_scratch"),
+                        build.index('make "${args[@]}" -j"$(nproc)" Image'))
+
     def test_package_has_real_version_checks_and_full_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

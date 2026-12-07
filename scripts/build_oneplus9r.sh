@@ -34,6 +34,10 @@ python3 "$builder/scripts/oneplus9r.py" config --kernel "$KERNEL_ROOT"
 release="$(make "${args[@]}" -s kernelrelease)"
 test "$release" = '4.19.157-perf+'
 printf 'ONEPLUS9R_KERNEL_RELEASE=%s\n' "$release"
+make "${args[@]}" KBUILD_SYMTYPES=1 'GENKSYMS=scripts/genksyms/genksyms -w' \
+    drivers/platform/msm/gsi/gsi.o
+llvm-nm out/drivers/platform/msm/gsi/gsi.o | grep -E ' [Aa] __crc_gsi_write_channel_scratch$'
+printf 'ONEPLUS9R_GSI_EXPORT_CRC=PASS\n'
 make "${args[@]}" -j"$(nproc)" fs/notify/fdinfo.o fs/susfs.o fs/exec.o fs/open.o fs/stat.o \
     fs/read_write.o kernel/sys.o kernel/reboot.o drivers/input/input.o
 make "${args[@]}" -j"$(nproc)" techpack/display/ drivers/input/touchscreen/oplus_touchscreen/ \

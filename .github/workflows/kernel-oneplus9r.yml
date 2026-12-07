@@ -133,5 +133,8 @@ jobs:
           path: |
             ${{ runner.temp }}/oneplus9r-build.log
             kernel/msm-4.19/out/.config
+            kernel/msm-4.19/out/drivers/platform/msm/gsi/gsi.o
+            kernel/msm-4.19/out/drivers/platform/msm/gsi/gsi.symtypes
+            kernel/msm-4.19/out/drivers/platform/msm/gsi/.gsi.o.cmd
           include-hidden-files: true
           if-no-files-found: ignore
