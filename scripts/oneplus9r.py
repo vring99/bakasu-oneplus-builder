@@ -65,7 +65,7 @@ def vendor_fdinfo(source):
 
 
 def strict_prototype(source, signature):
-    old, new = signature + "()\n", signature + "(void)\n"
+    old, new = signature + "()", signature + "(void)"
     if new in source and old not in source:
         return source
     return once(source, old, new)
@@ -75,7 +75,7 @@ def prepare_vendor(kernel):
     identity(kernel, KERNEL)
     for name, signature in VENDOR_PROTOTYPES.items():
         path = kernel / name
-        path.write_bytes(strict_prototype(path.read_text(encoding="utf-8"), signature).encode())
+        path.write_bytes(strict_prototype(path.read_bytes().decode("utf-8"), signature).encode())
     print("ONEPLUS9R_VENDOR_PROTOTYPES=PASS strict_checks=enabled")
 
 

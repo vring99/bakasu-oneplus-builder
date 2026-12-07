@@ -147,7 +147,7 @@ class RealSourceTests(unittest.TestCase):
             source = subprocess.check_output(["git", "-C", VENDOR, "show", "HEAD:" + name]).decode()
             fixed = target.strict_prototype(source, signature)
             self.assertNotEqual(fixed, source)
-            self.assertIn(signature + "(void)\n", fixed)
+            self.assertIn(signature + "(void)", fixed)
 
     def test_real_vdso_makefile_has_the_reproduced_prefix_bug(self):
         source = subprocess.check_output(
