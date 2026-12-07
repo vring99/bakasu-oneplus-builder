@@ -1,0 +1,143 @@
+"""OnePlus 9R source-shape and package checks; no local C/kernel compilation."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import oneplus9r as target
+
+SOURCE = os.environ.get("ONEPLUS9R_TEST_SOURCE")
+LEGACY = os.environ.get("ONEPLUS9R_TEST_LEGACY")
+REFERENCE = os.environ.get("ONEPLUS9R_TEST_REFERENCE")
+
+
+class ContractTests(unittest.TestCase):
+    def valid_config(self):
+        fragment = (ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8")
+        hardware = ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
+                    "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS", "MODULE_SIG_FORCE")
+        return fragment + "".join(f"CONFIG_{name}=y\n" for name in hardware)
+
+    def test_workflow_is_one_device_with_fixed_official_sources(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/kernel-oneplus9r.yml").read_text())
+        self.assertEqual(list(workflow["jobs"]), ["build-oneplus9r"])
+        self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
+        steps = workflow["jobs"]["build-oneplus9r"]["steps"]
+        refs = {step["with"]["repository"]: step["with"]["ref"] for step in steps
+                if "repository" in step.get("with", {})}
+        self.assertEqual(refs["OnePlusOSS/android_kernel_oneplus_sm8250"], target.KERNEL)
+        self.assertEqual(refs["OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250"], target.VENDOR)
+        self.assertEqual(refs["vring99/bakasu-gki-builder"], target.LEGACY)
+        commands = "\n".join(step.get("run", "") for step in steps)
+        self.assertIn(target.PRO, commands)
+        self.assertIn("--file fs/susfs.c --check", commands)
+        self.assertNotIn("selinux_hide_susfs.c", commands)
+
+    def test_config_preserves_modversions_signing_and_hardware(self):
+        valid = self.valid_config()
+        target.check_config(valid)
+        for name in ("KSU_SUSFS", "MODVERSIONS", "MODULE_SIG_FORCE", "TOUCHPANEL_OPLUS", "CNSS2"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                target.check_config(valid.replace(f"CONFIG_{name}=y", f"# CONFIG_{name} is not set"))
+
+    def test_installer_matches_observed_single_boot_layout(self):
+        source = (ROOT / "packaging/oneplus9r/anykernel.sh").read_text()
+        self.assertIn("IS_SLOT_DEVICE=0;", source)
+        self.assertNotIn("SLOT_SELECT=active", source)
+        self.assertIn('case "$BLOCK" in */boot)', source)
+        self.assertLess(source.index("sha256sum -c payload.sha256"), source.index("flash_boot;"))
+        self.assertGreater(source.index("Boot partition readback failed"), source.index("flash_boot;"))
+        self.assertEqual(target.RELEASE, "4.19.157-perf+")
+
+    def test_unknown_susfs_patch_fails_closed(self):
+        with self.assertRaises(ValueError):
+            target.adapt_patch(b"different reference")
+
+    def test_package_has_real_version_checks_and_full_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kernel = root / "kernel"
+            boot = kernel / "out/arch/arm64/boot"
+            boot.mkdir(parents=True)
+            image = bytearray(128)
+            image[0x38:0x3c] = b"ARM\x64"
+            image.extend(b"\0Linux version " + target.RELEASE.encode() + b" (test@host) ccca6f1e\0")
+            (boot / "Image").write_bytes(image)
+            (kernel / "out/.config").write_text(self.valid_config())
+            (kernel / "out/include/config").mkdir(parents=True)
+            (kernel / "out/include/config/kernel.release").write_text(target.RELEASE + "\n")
+            template = {"LICENSE": b"license", "tools/ak3-core.sh": b"core", "tools/magiskboot": b"mb",
+                        "tools/busybox": b"bb", "META-INF/com/google/android/update-binary": b"entry"}
+
+            def git(arguments, **kwargs):
+                if "rev-parse" in arguments:
+                    return target.AK3 if arguments[2] == str(root / "ak3") else target.LEGACY
+                if "ls-tree" in arguments:
+                    return "\n".join(template)
+                return template[arguments[-1].removeprefix("HEAD:")]
+
+            with patch.object(target.subprocess, "check_output", side_effect=git):
+                result = target.package(kernel, root / "ak3", root / "legacy", root / "dist")
+            with zipfile.ZipFile(result) as archive:
+                self.assertIsNone(archive.testzip())
+                metadata = json.loads(archive.read("package-info.json"))
+                self.assertEqual(metadata["kernel_release"], target.RELEASE)
+                self.assertEqual(metadata["vendor_module_compatibility"], "not_verified")
+                self.assertFalse(metadata["device_boot_tested"])
+                self.assertFalse({"dtb", "dtbo", "boot.img", "vendor_boot.img"} & set(archive.namelist()))
+                for line in archive.read("payload.sha256").decode().splitlines():
+                    digest, name = line.split("  ", 1)
+                    self.assertEqual(hashlib.sha256(archive.read(name)).hexdigest(), digest)
+
+
+@unittest.skipUnless(SOURCE and LEGACY and REFERENCE, "Pinned real source snapshots not supplied")
+class RealSourceTests(unittest.TestCase):
+    def test_seven_native_calls_match_pristine_official_9r(self):
+        target.identity(Path(SOURCE), target.KERNEL)
+        module = target.helpers(Path(LEGACY))
+        for name, call in module.HOOKS.items():
+            source = subprocess.check_output(["git", "-C", SOURCE, "show", "HEAD:" + name]).decode("utf-8")
+            result = module.native_hooks(name, source)
+            self.assertEqual(result.count(call), 1, name)
+            self.assertLess(result.index("extern int " + call.split("(")[0]), result.index(call), name)
+
+    def test_complete_susfs_patch_applies_to_pristine_official_files(self):
+        reference = Path(REFERENCE)
+        target.identity(reference, target.REFERENCE)
+        raw = (reference / "Patches/Patch/susfs_patch_to_4.19.patch").read_bytes().replace(b"\r\n", b"\n")
+        adapted = target.adapt_patch(raw)
+        names = re.findall(rb"^--- a/(.+)$", adapted, re.M)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            for name in names:
+                name = name.decode()
+                data = subprocess.check_output(["git", "-C", SOURCE, "show", "HEAD:" + name])
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            command = ["git", "-C", str(root), "apply", "--recount", "--ignore-space-change", "--ignore-whitespace"]
+            subprocess.run([*command, "--check", "-"], input=adapted, check=True, capture_output=True)
+            subprocess.run([*command, "-"], input=adapted, check=True, capture_output=True)
+            namespace = (root / "fs/namespace.c").read_text(encoding="utf-8")
+            self.assertIn("#ifdef CONFIG_OPLUS_SECURE_GUARD", namespace)
+            self.assertIn("susfs_alloc_unshare_ksu_vfsmnt", namespace)
+            fdinfo = (root / "fs/notify/fdinfo.c").read_text(encoding="utf-8")
+            self.assertIn("mask, mark->ignored_mask);", fdinfo)
+            self.assertNotIn("inotify_mark_user_mask(", fdinfo)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,204 @@
+"""Pinned official OnePlus 9R source integration and single-boot AK3 packaging."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import stat
+import subprocess
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+KERNEL = "b339700f85cb393563c802733bc39cca2617190c"
+VENDOR = "aa8395c52848104591110306e9cb5cdb4ce55a7a"
+PRO = "ccca6f1e2a58cd1a92f520b1ffcad8de4b21ff21"
+LEGACY = "306bff362ba2fcca6baf070c77587edb186320d3"
+REFERENCE = "64fdd124a5c28c2e0d0ff31ffaf870b2074811c4"
+PATCH_SHA = "0b0b1f5ce1b4a9ea2fb801e619a13ebc4097f1d42deed7205376b74040bc47fd"
+AK3 = "41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
+RELEASE = "4.19.157-perf+"
+PACKAGE = "35345-OnePlus9R-4.19.157-bakasupro-SUSFS-AnyKernel3.zip"
+
+
+def identity(path, expected):
+    actual = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+    if actual != expected:
+        raise ValueError(f"Unexpected source revision: {path}")
+
+
+def once(source, old, new):
+    if source.count(old) != 1:
+        raise ValueError(f"Source context drift: {old[:90]!r}")
+    return source.replace(old, new, 1)
+
+
+def helpers(path):
+    identity(path, LEGACY)
+    spec = importlib.util.spec_from_file_location("legacy_susfs", path / "scripts/prepare_k40_susfs.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def adapt_patch(raw):
+    if hashlib.sha256(raw).hexdigest() != PATCH_SHA:
+        raise ValueError("Unexpected pinned SUSFS patch")
+    sections = re.split(r"(?=^diff --git )", raw.decode(), flags=re.M)
+    indexes = {}
+    for index, section in enumerate(sections):
+        match = re.match(r"diff --git a/(\S+) b/\1\n", section)
+        if match:
+            indexes[match[1]] = index
+    source = sections[indexes["fs/namespace.c"]]
+    guard = ("#ifdef CONFIG_OPLUS_SECURE_GUARD\n#ifdef CONFIG_OPLUS_MOUNT_BLOCK\n"
+             "#ifdef CONFIG_OPLUS_KEVENT_UPLOAD\n#include <linux/oplus_kevent.h>\n"
+             "#endif /* CONFIG_OPLUS_KEVENT_UPLOAD */\n#endif /* CONFIG_OPLUS_MOUNT_BLOCK */\n"
+             "#endif /* CONFIG_OPLUS_SECURE_GUARD*/\n\n")
+    source = once(source, ' #include "internal.h"\n \n+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT',
+                  ' #include "internal.h"\n \n' +
+                  "".join(" " + line + "\n" for line in guard.splitlines()) +
+                  '+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT')
+    sections[indexes["fs/namespace.c"]] = source
+    source = sections[indexes["fs/proc/task_mmu.c"]]
+    source = once(source, " #include <linux/ctype.h>\n+", " #include <linux/ctype.h>\n #include <linux/sched/signal.h>\n+")
+    sections[indexes["fs/proc/task_mmu.c"]] = source
+    source = sections[indexes["fs/notify/fdinfo.c"]]
+    # The vendor tree predates inotify_mark_user_mask(). Preserve its mask ABI.
+    source = source.replace("inotify_mark_user_mask(mark)", "(mark->mask & IN_ALL_EVENTS)")
+    old = (' \t\tseq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",\n'
+           ' \t\t\t   inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\n'
+           ' \t\t\t   (mark->mask & IN_ALL_EVENTS));\n')
+    new = ('\t\t/*\n\t\t * IN_ALL_EVENTS represents all of the mask bits\n'
+           '\t\t * that we expose to userspace.  There is at\n'
+           '\t\t * least one bit (FS_EVENT_ON_CHILD) which is\n'
+           '\t\t * used only internally to the kernel.\n\t\t */\n'
+           '\t\tu32 mask = mark->mask & IN_ALL_EVENTS;\n'
+           '\t\tseq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:%x ",\n'
+           '\t\t\t   inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,\n'
+           '\t\t\t   mask, mark->ignored_mask);\n')
+    source = once(source, old, "".join(" " + line + "\n" for line in new.splitlines()))
+    sections[indexes["fs/notify/fdinfo.c"]] = source
+    return "".join(sections).encode()
+
+
+def verify(kernel, legacy):
+    module = helpers(legacy)
+    for name, call in module.HOOKS.items():
+        source = (kernel / name).read_text(encoding="utf-8")
+        function = call.split("(")[0]
+        if source.count(call) != 1 or source.index("extern int " + function) > source.index(call):
+            raise ValueError(f"Native Pro hook missing or declared too late: {name}")
+    if '#define SUSFS_VERSION "v2.4.0"' not in (kernel / "include/linux/susfs.h").read_text(encoding="utf-8"):
+        raise ValueError("Wrong SUSFS version")
+    if "static int filename_lookup(" in (kernel / "fs/namei.c").read_text(encoding="utf-8"):
+        raise ValueError("Native filename API remains private")
+    if "inotify_mark_user_mask(" in (kernel / "fs/notify/fdinfo.c").read_text(encoding="utf-8"):
+        raise ValueError("Unsupported vendor inotify ABI")
+    print("ONEPLUS9R_NATIVE_SUSFS=PASS Pro=35345 SUSFS=v2.4.0")
+
+
+def integrate(kernel, reference, legacy):
+    identity(kernel, KERNEL)
+    identity(reference, REFERENCE)
+    module = helpers(legacy)
+    if (kernel / "include/linux/susfs.h").exists():
+        verify(kernel, legacy)
+        return
+    for name in module.HOOKS:
+        module.native_hooks(name, (kernel / name).read_text(encoding="utf-8"))
+    raw = (reference / "Patches/Patch/susfs_patch_to_4.19.patch").read_bytes().replace(b"\r\n", b"\n")
+    patch = adapt_patch(raw)
+    command = ["git", "-C", str(kernel), "apply", "--recount", "--ignore-space-change", "--ignore-whitespace"]
+    subprocess.run([*command, "--check", "-"], input=patch, check=True)
+    subprocess.run([*command, "-"], input=patch, check=True)
+    for name in module.HOOKS:
+        path = kernel / name
+        path.write_bytes(module.native_hooks(name, path.read_text(encoding="utf-8")).encode())
+    path = kernel / "fs/namei.c"
+    path.write_bytes(once(path.read_text(encoding="utf-8"),
+                         "static int filename_lookup(int dfd, struct filename *name, unsigned flags,",
+                         "int filename_lookup(int dfd, struct filename *name, unsigned flags,").encode())
+    verify(kernel, legacy)
+
+
+def config_values(text):
+    values = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"(CONFIG_\w+)=(.*)|# (CONFIG_\w+) is not set", line)
+        if match:
+            values[match[1] or match[3]] = match[2] if match[1] else "n"
+    return values
+
+
+def check_config(text):
+    values = config_values(text)
+    required = config_values((ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8"))
+    required.update({"CONFIG_" + name: "y" for name in
+                     ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
+                      "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS", "MODULE_SIG_FORCE")})
+    errors = [f"{key}: expected {value}, got {values.get(key, 'n')}"
+              for key, value in required.items() if values.get(key, "n") != value]
+    if errors:
+        raise ValueError("9R resolved config mismatch:\n" + "\n".join(errors))
+
+
+def package(kernel, template, legacy, dist):
+    identity(template, AK3)
+    identity(legacy, LEGACY)
+    image = (kernel / "out/arch/arm64/boot/Image").read_bytes()
+    if len(image) < 64 or image[0x38:0x3c] != b"ARM\x64":
+        raise ValueError("Invalid raw ARM64 Image")
+    if b"Linux version " + RELEASE.encode() + b" " not in image or b"ccca6f1e" not in image:
+        raise ValueError("Wrong binary kernel release or Pro source")
+    if (kernel / "out/include/config/kernel.release").read_text(encoding="utf-8").strip() != RELEASE:
+        raise ValueError("Wrong generated kernel release")
+    check_config((kernel / "out/.config").read_text(encoding="utf-8"))
+    names = subprocess.check_output(["git", "-C", str(template), "ls-tree", "-r", "--name-only", "HEAD",
+                                     "LICENSE", "META-INF", "tools"], text=True).splitlines()
+    files = {name: subprocess.check_output(["git", "-C", str(template), "show", "HEAD:" + name]) for name in names}
+    installer = (ROOT / "packaging/oneplus9r/anykernel.sh").read_bytes().replace(b"\r\n", b"\n")
+    files.update({"Image": image, "anykernel.sh": installer})
+    files["package-info.json"] = (json.dumps({
+        "device_source_target": "OnePlus9R LE2100", "version": 35345, "version_name": "4.3.0",
+        "kernel": "4.19.157", "kernel_release": RELEASE, "kernel_commit": KERNEL,
+        "vendor_commit": VENDOR, "pro_commit": PRO, "susfs": "v2.4.0", "anykernel_commit": AK3,
+        "kernel_sha256": hashlib.sha256(image).hexdigest(), "boot_layout": "single boot, header v2",
+        "device_boot_tested": False, "vendor_module_compatibility": "not_verified",
+    }, indent=2) + "\n").encode()
+    files["payload.sha256"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                                      for name, data in sorted(files.items())).encode()
+    dist.mkdir(parents=True, exist_ok=True)
+    target = dist / PACKAGE
+    with zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in sorted(files.items()):
+            entry = zipfile.ZipInfo(name, (2026, 12, 7, 0, 0, 0))
+            entry.create_system = 3
+            executable = name.endswith(".sh") or name.startswith("tools/") or name.endswith("update-binary")
+            entry.external_attr = (stat.S_IFREG | (0o755 if executable else 0o644)) << 16
+            archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    with zipfile.ZipFile(target) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("AK3 CRC failure")
+    (dist / "SHA256SUMS").write_text(f"{hashlib.sha256(target.read_bytes()).hexdigest()}  {target.name}\n")
+    return target
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("integrate", "check", "config", "package"))
+    parser.add_argument("--kernel", type=Path, required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--legacy", type=Path)
+    parser.add_argument("--ak3", type=Path)
+    parser.add_argument("--dist", type=Path)
+    args = parser.parse_args()
+    if args.command == "integrate":
+        integrate(args.kernel, args.reference, args.legacy)
+    elif args.command == "check":
+        verify(args.kernel, args.legacy)
+    elif args.command == "config":
+        check_config((args.kernel / "out/.config").read_text(encoding="utf-8"))
+    else:
+        print(package(args.kernel, args.ak3, args.legacy, args.dist))

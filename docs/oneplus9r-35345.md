@@ -1,0 +1,63 @@
+# OnePlus 9R / BakaSU Pro 35345
+
+## Fixed inputs
+
+- Kernel: OnePlusOSS/android_kernel_oneplus_sm8250,
+  oneplus/sm8250_u_14.0.0_op9r, b339700f85cb393563c802733bc39cca2617190c.
+- Matching drivers/device trees: OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250,
+  same branch, aa8395c52848104591110306e9cb5cdb4ce55a7a.
+- Native Pro: vring99/BakaSU, ccca6f1e2a58cd1a92f520b1ffcad8de4b21ff21,
+  4.3.0 / 35345; the validated legacy AVTAB compatibility baseline.
+- Shared native 4.19 hook generator: vring99/bakasu-gki-builder,
+  306bff362ba2fcca6baf070c77587edb186320d3. Only the generic seven native
+  call-site transformations are reused; no K40 board or display configuration.
+- SUSFS 2.4 reference: JackA1ltman/NonGKI_Kernel_Build_2nd,
+  64fdd124a5c28c2e0d0ff31ffaf870b2074811c4.
+- Proton Clang: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e.
+- AnyKernel3: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1.
+
+## Live device evidence
+
+On 2026-12-07 the user explicitly authorized read-only queries on remote device
+ID nabu. It currently identifies as OnePlus 9R LE2100 / kona, Android 14,
+LE2100_14.0.0.605(CN01), not the earlier Xiaomi Pad 5 that used that alias.
+The actual release is 4.19.157-perf+, built with Clang 10.0.7. This dedicated
+target retains that release-string format; source identities stay in receipts.
+
+The device has a single boot partition at /dev/block/sde11, 100663296 bytes,
+boot header v2, 4096-byte pages and a raw ARM64 kernel payload. No boot_a/boot_b
+was observed and ro.boot.slot_suffix is empty. The installer therefore uses
+IS_SLOT_DEVICE=0 and writes only boot, with payload hashes and complete written
+boot-image readback. It does not replace DTB/DTBO/vendor_boot/vbmeta payloads.
+Existing clean ramdisks are retained; a recognized Magisk ramdisk must contain
+its own restorable backup before conversion to built-in Pro.
+
+Live MODVERSIONS, MODULE_SIG_FORCE, CNSS2, Oplus touch/charger, DRM and KGSL
+are enabled. WLAN and about thirty audio modules are loaded from vendor.
+The device disconnected before optional full config/module-file export.
+The three read-only commands succeeded, were not truncated, and their round
+was explicitly ended. No flashing, reboot, module replacement or policy change
+was performed or newly authorized.
+
+## Integration and validation boundaries
+
+The original vendor/kona-perf_defconfig remains the base. Only the explicit
+Pro/SUSFS fragment is merged; module signature enforcement and symbol versions
+are not disabled to force acceptance of unknown modules. The official vendor
+tree is restored at its expected relative paths, including display/camera/video.
+
+The exact normalized SUSFS patch is hash-pinned. Its namespace and task_mmu
+include context is rebased around existing Oplus code, without deleting that
+code. The fdinfo port preserves the vendor ignored-mask output and replaces
+the unavailable inotify_mark_user_mask helper with the same mask expression.
+All seven native Pro calls and declaration ordering are checked. Native Pro
+type-key/context tools run in CI; no builder-side SELinux overlay is introduced.
+
+The dedicated workflow is .github/workflows/kernel-oneplus9r.yml. Existing
+MTK/Snapdragon matrices, other targets and the primary dirty worktrees are not
+modified. Kernel/C compilation is GitHub-only. Host source-shape checks and
+CI success are not boot acceptance or vendor-module ABI/signature proof.
+The resulting AK3 is a build candidate until real-device validation; original
+vendor module CRCs and trusted signing keys must be checked before declaring
+WLAN/audio compatible. No OSS publication or device flashing is part of this
+compile-only request.

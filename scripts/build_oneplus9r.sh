@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${KERNEL_ROOT:?}"
+: "${VENDOR_ROOT:?}"
+: "${LEGACY_ROOT:?}"
+: "${TOOLCHAIN_ROOT:?}"
+: "${ANYKERNEL_ROOT:?}"
+: "${DIST_ROOT:?}"
+builder="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$TOOLCHAIN_ROOT/bin:$PATH"
+export BRAND_SHOW_FLAG=oneplus
+cd "$KERNEL_ROOT"
+grep -Fx 'KSU_VERSION := 35345' KernelSU/kernel/Kbuild
+grep -Fx '4.3.0' KernelSU/kernel/VERSION
+args=(ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+      LOCALVERSION=+ CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+      CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
+make "${args[@]}" vendor/kona-perf_defconfig
+KCONFIG_CONFIG=out/.config bash scripts/kconfig/merge_config.sh -m out/.config "$builder/config/oneplus9r-pro.config"
+make "${args[@]}" olddefconfig
+python3 "$builder/scripts/oneplus9r.py" config --kernel "$KERNEL_ROOT"
+release="$(make "${args[@]}" -s kernelrelease)"
+test "$release" = '4.19.157-perf+'
+printf 'ONEPLUS9R_KERNEL_RELEASE=%s\n' "$release"
+make "${args[@]}" -j"$(nproc)" fs/notify/fdinfo.o fs/susfs.o fs/exec.o fs/open.o fs/stat.o \
+    fs/read_write.o kernel/sys.o kernel/reboot.o drivers/input/input.o
+make "${args[@]}" -j"$(nproc)" Image
+test -s out/vmlinux
+grep -Eq ' [tT] ksu_handle_sys_reboot$' out/System.map
+grep -Eq ' [tT] susfs_init$' out/System.map
+python3 "$builder/scripts/oneplus9r.py" package --kernel "$KERNEL_ROOT" --legacy "$LEGACY_ROOT" \
+    --ak3 "$ANYKERNEL_ROOT" --dist "$DIST_ROOT"
+cp out/.config "$DIST_ROOT/resolved.config"
+cp out/System.map "$DIST_ROOT/System.map"
+if [ -s out/Module.symvers ]; then cp out/Module.symvers "$DIST_ROOT/Module.symvers"; fi
+{
+  printf 'Device: OnePlus 9R LE2100; ColorOS 14 source configuration\nKernel: '
+  git rev-parse HEAD
+  printf 'Vendor source: '
+  git -C "$VENDOR_ROOT" rev-parse HEAD
+  printf 'Kernel release: %s\nBakaSU Pro 4.3.0 / 35345: ' "$release"
+  git -C KernelSU rev-parse HEAD
+  printf 'SUSFS: v2.4.0\nAnyKernel3: '
+  git -C "$ANYKERNEL_ROOT" rev-parse HEAD
+  printf 'Toolchain: '
+  git -C "$TOOLCHAIN_ROOT" rev-parse HEAD
+  printf 'Device flash/boot acceptance: not performed\nVendor module CRC/signing compatibility: not verified\n'
+  clang --version
+} > "$DIST_ROOT/build-info.txt"
+git -C KernelSU diff --exit-code HEAD -- kernel
