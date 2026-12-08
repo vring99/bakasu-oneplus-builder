@@ -83,6 +83,14 @@ requires a real absolute `__crc_gsi_write_channel_scratch` before building Image
 This checks unchanged compiled instructions, not complete driver compatibility.
 The historical parser failure is documented at https://stackoverflow.com/a/66250712.
 
+The first complete candidate passed CI but failed sampled stock module CRC
+comparison (143 mismatches). It is not approved for flashing. The official
+`device/qcom/kernelscripts/buildkernel.sh` user profile merges
+`arch/arm64/configs/vendor/debugfs.config`; this step is now restored and the
+resolved config must keep DEBUG_FS and PAGE_OWNER disabled. The stock module
+CRC check must be repeated on this changed profile. Neither CI nor this config
+change alone proves that the remaining stock driver ABI and hardware match.
+
 ## Initial CI checkout failure
 
 Run 47840932300 at builder 84412796f93edd7d756bb30522cec7082a5f9109

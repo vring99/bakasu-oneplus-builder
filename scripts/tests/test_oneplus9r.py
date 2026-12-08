@@ -60,6 +60,15 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             target.check_config(valid.replace("# CONFIG_MODULE_SIG_FORCE is not set", "CONFIG_MODULE_SIG_FORCE=y"))
 
+    def test_user_release_profile_is_merged_and_enforced(self):
+        build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
+        self.assertIn('arch/arm64/configs/vendor/debugfs.config', build)
+        valid = self.valid_config()
+        target.check_config(valid)
+        for name in ("DEBUG_FS", "PAGE_OWNER"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                target.check_config(valid + f"CONFIG_{name}=y\n")
+
     def test_installer_matches_observed_single_boot_layout(self):
         source = (ROOT / "packaging/oneplus9r/anykernel.sh").read_text()
         self.assertIn("IS_SLOT_DEVICE=0;", source)
@@ -180,6 +189,7 @@ class ContractTests(unittest.TestCase):
                 self.assertFalse(metadata["device_boot_tested"])
                 self.assertFalse(metadata["module_sig_force"])
                 self.assertTrue(metadata["module_modversions"])
+                self.assertEqual(metadata["build_variant"], "user")
                 self.assertFalse({"dtb", "dtbo", "boot.img", "vendor_boot.img"} & set(archive.namelist()))
                 for line in archive.read("payload.sha256").decode().splitlines():
                     digest, name = line.split("  ", 1)
@@ -188,6 +198,16 @@ class ContractTests(unittest.TestCase):
 
 @unittest.skipUnless(SOURCE and LEGACY and REFERENCE, "Pinned real source snapshots not supplied")
 class RealSourceTests(unittest.TestCase):
+    def test_official_user_build_disables_debugfs(self):
+        profile = subprocess.check_output(["git", "-C", SOURCE, "show",
+                                           "HEAD:arch/arm64/configs/vendor/debugfs.config"]).decode()
+        self.assertEqual(target.config_values(profile), {"CONFIG_PAGE_OWNER": "n", "CONFIG_DEBUG_FS": "n"})
+        if VENDOR:
+            script = subprocess.check_output(["git", "-C", VENDOR, "show",
+                                              "HEAD:device/qcom/kernelscripts/buildkernel.sh"]).decode()
+            self.assertIn('if [ ${TARGET_BUILD_VARIANT} == "user" ]', script)
+            self.assertIn('configs/vendor/debugfs.config', script)
+
     def test_pinned_gsi_private_return_annotation_matches_parser_failure(self):
         source = subprocess.check_output(["git", "-C", SOURCE, "show",
                                           "HEAD:drivers/platform/msm/gsi/gsi.c"]).decode()

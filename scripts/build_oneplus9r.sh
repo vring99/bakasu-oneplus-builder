@@ -28,9 +28,11 @@ args=(ARCH=arm64 SUBARCH=arm64 O=out LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-
       LOCALVERSION=+ CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
       CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
 make "${args[@]}" vendor/kona-perf_defconfig
-KCONFIG_CONFIG=out/.config bash scripts/kconfig/merge_config.sh -m out/.config "$builder/config/oneplus9r-pro.config"
+KCONFIG_CONFIG=out/.config bash scripts/kconfig/merge_config.sh -m out/.config \
+    arch/arm64/configs/vendor/debugfs.config "$builder/config/oneplus9r-pro.config"
 make "${args[@]}" olddefconfig
 python3 "$builder/scripts/oneplus9r.py" config --kernel "$KERNEL_ROOT"
+printf 'ONEPLUS9R_BUILD_VARIANT=user DEBUG_FS=n PAGE_OWNER=n\n'
 release="$(make "${args[@]}" -s kernelrelease)"
 test "$release" = '4.19.157-perf+'
 printf 'ONEPLUS9R_KERNEL_RELEASE=%s\n' "$release"
@@ -62,7 +64,7 @@ cp out/.config "$DIST_ROOT/resolved.config"
 cp out/System.map "$DIST_ROOT/System.map"
 if [ -s out/Module.symvers ]; then cp out/Module.symvers "$DIST_ROOT/Module.symvers"; fi
 {
-  printf 'Device: OnePlus 9R LE2100; ColorOS 14 source configuration\nKernel: '
+  printf 'Device: OnePlus 9R LE2100; ColorOS 14 user source configuration\nKernel: '
   git rev-parse HEAD
   printf 'Vendor source: '
   git -C "$VENDOR_ROOT" rev-parse HEAD
