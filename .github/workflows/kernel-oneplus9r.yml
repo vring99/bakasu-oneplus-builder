@@ -2,6 +2,11 @@ name: OnePlus 9R 4.19.157 / BakaSU Pro 35345
 
 on:
   workflow_dispatch:
+    inputs:
+      image_only:
+        description: Export raw Image for boot-image testing without packaging AK3
+        type: boolean
+        default: false
   push:
     branches: [codex/oneplus9r-35345-20261207]
     paths:
@@ -32,6 +37,7 @@ jobs:
       DIST_ROOT: ${{ github.workspace }}/dist-oneplus9r
       KBUILD_BUILD_USER: vring
       KBUILD_BUILD_HOST: github-actions
+      ONEPLUS9R_IMAGE_ONLY: ${{ inputs.image_only && '1' || '0' }}
     steps:
       - name: Check out 9R build scripts
         uses: actions/checkout@v6
@@ -76,6 +82,7 @@ jobs:
           path: proton-clang
           persist-credentials: false
       - name: Check out fixed upstream AnyKernel3
+        if: ${{ !inputs.image_only }}
         uses: actions/checkout@v6
         with:
           repository: osm0sis/AnyKernel3
@@ -114,14 +121,14 @@ jobs:
           python3 "$LEGACY_ROOT/scripts/check_bakasu_susfs_type_keys.py" --native KernelSU/scripts/susfs_type_keys.py --file fs/susfs.c --check
           python3 KernelSU/scripts/susfs_context_buffer.py --file security/selinux/ss/services.c
           python3 KernelSU/scripts/susfs_context_buffer.py --file security/selinux/ss/services.c --check
-      - name: Compile OnePlus 9R Image and package single-boot AK3
+      - name: Compile OnePlus 9R Image and selected output
         run: |
           set -euo pipefail
           bash builder/scripts/build_oneplus9r.sh 2>&1 | tee "$RUNNER_TEMP/oneplus9r-build.log"
       - name: Upload OnePlus 9R package and source evidence
         uses: actions/upload-artifact@v4
         with:
-          name: 35345-OnePlus9R-ColorOS14-4.19.157-bakasupro-SUSFS
+          name: 35345-OnePlus9R-ColorOS14-4.19.157-bakasupro-SUSFS${{ inputs.image_only && '-Image' || '' }}
           path: dist-oneplus9r/
           compression-level: 0
           if-no-files-found: error

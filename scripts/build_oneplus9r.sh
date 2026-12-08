@@ -10,7 +10,7 @@ builder="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$TOOLCHAIN_ROOT/bin:$PATH"
 export BRAND_SHOW_FLAG=oneplus
 command -v arm-linux-gnueabi-as
-command -v ld.lld llvm-ar llvm-nm llvm-objcopy
+command -v ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump
 ld.lld --version
 arm-linux-gnueabi-as --version | head -n 1
 compat_driver="$(clang --target=arm-linux-gnueabi --prefix="$TOOLCHAIN_ROOT/bin/arm-linux-gnueabi-" \
@@ -52,14 +52,23 @@ llvm-nm out/drivers/platform/msm/gsi/gsi.o | grep -E ' [Aa] __crc_gsi_write_chan
 printf 'ONEPLUS9R_GSI_EXPORT_CRC=PASS\n'
 make "${args[@]}" -j"$(nproc)" fs/notify/fdinfo.o fs/susfs.o fs/exec.o fs/open.o fs/stat.o \
     fs/read_write.o kernel/sys.o kernel/reboot.o drivers/input/input.o
+llvm-objdump -r out/fs/exec.o | grep -E 'R_AARCH64_CALL26[[:space:]]+ksu_setup_preinit_file([[:space:]]|$)'
+printf 'ONEPLUS9R_PREINIT_EXEC_REFERENCE=PASS\n'
 make "${args[@]}" -j"$(nproc)" techpack/display/ drivers/input/touchscreen/oplus_touchscreen/ \
     drivers/soc/oplus/system/uboot_log/
 make "${args[@]}" -j"$(nproc)" Image
 test -s out/vmlinux
 grep -Eq ' [tT] ksu_handle_sys_reboot$' out/System.map
 grep -Eq ' [tT] susfs_init$' out/System.map
-python3 "$builder/scripts/oneplus9r.py" package --kernel "$KERNEL_ROOT" --legacy "$LEGACY_ROOT" \
-    --ak3 "$ANYKERNEL_ROOT" --dist "$DIST_ROOT"
+grep -Eq ' [tT] ksu_setup_preinit_file$' out/System.map
+mkdir -p "$DIST_ROOT"
+if [ "${ONEPLUS9R_IMAGE_ONLY:-0}" = 1 ]; then
+    cp out/arch/arm64/boot/Image "$DIST_ROOT/Image"
+    (cd "$DIST_ROOT" && sha256sum Image > SHA256SUMS)
+else
+    python3 "$builder/scripts/oneplus9r.py" package --kernel "$KERNEL_ROOT" --legacy "$LEGACY_ROOT" \
+        --ak3 "$ANYKERNEL_ROOT" --dist "$DIST_ROOT"
+fi
 cp out/.config "$DIST_ROOT/resolved.config"
 cp out/System.map "$DIST_ROOT/System.map"
 if [ -s out/Module.symvers ]; then cp out/Module.symvers "$DIST_ROOT/Module.symvers"; fi
@@ -71,8 +80,13 @@ if [ -s out/Module.symvers ]; then cp out/Module.symvers "$DIST_ROOT/Module.symv
   git -C "$VENDOR_ROOT" rev-parse HEAD
   printf 'Kernel release: %s\nBakaSU Pro 4.3.0 / 35345: ' "$release"
   git -C KernelSU rev-parse HEAD
-  printf 'SUSFS: v2.4.0\nAnyKernel3: '
-  git -C "$ANYKERNEL_ROOT" rev-parse HEAD
+  printf 'SUSFS: v2.4.0\n'
+  if [ "${ONEPLUS9R_IMAGE_ONLY:-0}" = 1 ]; then
+    printf 'Output: raw Image only; no AnyKernel3 package\n'
+  else
+    printf 'AnyKernel3: '
+    git -C "$ANYKERNEL_ROOT" rev-parse HEAD
+  fi
   printf 'Toolchain: '
   git -C "$TOOLCHAIN_ROOT" rev-parse HEAD
   printf 'Module signature policy: CONFIG_MODULE_SIG=y, CONFIG_MODULE_SIG_FORCE=n (user requested)\n'

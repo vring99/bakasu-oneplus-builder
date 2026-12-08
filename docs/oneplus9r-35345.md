@@ -158,3 +158,52 @@ Download/OnePlus9R-LE2100-boot-current-20261207-224152-29866.img (100663296 byte
 Partition and file SHA-256 both equal
 c770b449cbff9ad56a4695c9ae48af5aa3d89fd2a3d98b5a1b34982ebd55a6f9.
 The independent sidecar check passed. No flash or reboot was performed.
+
+## Offline preinit call-site repair
+
+The kernel from run 47960856654 was reported to hang at boot, including a
+later plain boot-image attempt. Offline Image analysis found six direct calls
+to the legacy Pro exec entry, but none to ksu_setup_preinit_file. This is an
+integration gap, not a confirmed explanation of the boot hang. Persistent
+kernel logging initializes after Pro, so absent logs cannot exclude Pro faults.
+
+Only the 9R generator now extends do_execveat_common. The original Root hook
+still executes once. PID 1's plain /system/bin/init exec gets a separate
+getname_kernel copy for the pinned native preinit helper; that helper checks
+the selinux_setup argument and the staged runner. Ordinary execs, failed
+filename lookups and other tasks retain their existing path.
+
+The legacy __do_execve_file consumes its filename on both success and failure.
+The native post-exec helper must therefore not be called with that consumed
+filename. The 9R wrapper instead keeps the original filename untouched,
+executes the runner using the copy, and on a recoverable error closes the
+temporary fd (including fd 0) before executing original init once. Successful
+exec relies on the helper's O_CLOEXEC flag; a fatal exec error is not retried.
+The retry guard checks signal_pending, not fatal_signal_pending: this vendor
+kernel marks post-commit exec failure with SIGSEGV, while the latter predicate
+only checks SIGKILL. Pending signals prevent fallback with potentially invalid
+old userspace argument pointers.
+Error-path fd cleanup is independent of that retry guard, so a pending handled
+signal cannot leave the staged runner fd open when execution fails.
+
+The helper-modified filename is discarded immediately after setup. The wrapper
+reconstructs a terminated /proc/self/fd path from the returned fd and obtains
+a fresh filename for exec. This avoids depending on the pinned helper's missing
+terminator for larger fd values without modifying the Pro source. Failure to
+allocate that second copy closes the fd and retains the normal init path.
+There is no recursive call to the wrapper, no second Root-hook invocation and
+no change to the inner official exec implementation or its security checks.
+
+The fixed Pro/source pins, SUSFS, signatures and release string are unchanged.
+The shared K40 generator is not modified by this 9R-specific lifetime adapter.
+Host regressions check the exact CN605 transformation, source drift rejection,
+idempotence, guards and cleanup structure. Future cloud builds must also find
+the real AArch64 call relocation in fs/exec.o and the helper in System.map.
+These checks do not execute the new C path or establish device boot. At this
+offline checkpoint no new compilation, CI dispatch, package, OSS replacement
+or device operation has been performed.
+
+The optional workflow_dispatch input image_only defaults to false. Setting it
+to true skips the AK3 checkout and packaging, exporting raw Image, SHA256SUMS
+and source/configuration evidence for a separate boot-image test. This does not
+change the original packaging default or authorize any device operation.

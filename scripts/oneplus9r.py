@@ -82,6 +82,55 @@ def gsi_return_type(source):
     return once(source, old, new)
 
 
+def exec_preinit(source):
+    declaration = "extern int ksu_handle_execveat(int *, struct filename **, void *, void *, int *);"
+    declarations = declaration + "\nextern int ksu_setup_preinit_file(struct filename **, struct user_arg_ptr *);"
+    old = ("{\n#ifdef CONFIG_KSU_SUSFS\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
+           "#endif\n\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);\n}")
+    new = """{
+#ifdef CONFIG_KSU_SUSFS
+	struct filename *preinit_filename;
+	char preinit_path[32];
+	int preinit_fd, retval;
+
+	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+	if (current->pid == 1 && fd == AT_FDCWD && flags == 0 &&
+	    filename && !IS_ERR(filename) &&
+	    !strcmp(filename->name, "/system/bin/init")) {
+		/* The legacy exec consumes its filename even when loading fails. */
+		preinit_filename = getname_kernel(filename->name);
+		if (!IS_ERR(preinit_filename)) {
+			preinit_fd = ksu_setup_preinit_file(&preinit_filename, &argv);
+			putname(preinit_filename);
+			if (preinit_fd >= 0) {
+				/* Do not reuse the legacy helper's potentially unterminated name. */
+				snprintf(preinit_path, sizeof(preinit_path), "/proc/self/fd/%d", preinit_fd);
+				preinit_filename = getname_kernel(preinit_path);
+				if (IS_ERR(preinit_filename)) {
+					__close_fd(current->files, preinit_fd);
+				} else {
+					retval = __do_execve_file(fd, preinit_filename, argv, envp, flags, NULL);
+					if (retval < 0) {
+						__close_fd(current->files, preinit_fd);
+						if (!signal_pending(current))
+							return __do_execve_file(fd, filename, argv, envp, flags, NULL);
+					}
+					putname(filename);
+					return retval;
+				}
+			}
+		}
+	}
+#endif
+	return __do_execve_file(fd, filename, argv, envp, flags, NULL);
+}"""
+    if "ksu_setup_preinit_file(" in source:
+        if source.count(declarations) != 1 or source.count(new) != 1:
+            raise ValueError("Partial or drifted OnePlus 9R preinit hook")
+        return source
+    return once(once(source, declaration, declarations), old, new)
+
+
 def prepare_vendor(kernel):
     identity(kernel, KERNEL)
     for name, (signature, parameters) in VENDOR_PROTOTYPES.items():
@@ -138,6 +187,9 @@ def verify(kernel, legacy):
         function = call.split("(")[0]
         if source.count(call) != 1 or source.index("extern int " + function) > source.index(call):
             raise ValueError(f"Native Pro hook missing or declared too late: {name}")
+    source = (kernel / "fs/exec.c").read_text(encoding="utf-8")
+    if exec_preinit(source) != source:
+        raise ValueError("OnePlus 9R preinit hook is missing")
     if '#define SUSFS_VERSION "v2.4.0"' not in (kernel / "include/linux/susfs.h").read_text(encoding="utf-8"):
         raise ValueError("Wrong SUSFS version")
     if "static int filename_lookup(" in (kernel / "fs/namei.c").read_text(encoding="utf-8"):
@@ -162,10 +214,14 @@ def integrate(kernel, reference, legacy):
     if (kernel / "include/linux/susfs.h").exists():
         fdinfo = kernel / "fs/notify/fdinfo.c"
         fdinfo.write_bytes(vendor_fdinfo(fdinfo.read_text(encoding="utf-8")).encode())
+        path = kernel / "fs/exec.c"
+        path.write_bytes(exec_preinit(path.read_text(encoding="utf-8")).encode())
         verify(kernel, legacy)
         return
     for name in module.HOOKS:
-        module.native_hooks(name, (kernel / name).read_text(encoding="utf-8"))
+        prepared = module.native_hooks(name, (kernel / name).read_text(encoding="utf-8"))
+        if name == "fs/exec.c":
+            exec_preinit(prepared)
     raw = (reference / "Patches/Patch/susfs_patch_to_4.19.patch").read_bytes().replace(b"\r\n", b"\n")
     patch = adapt_patch(raw)
     command = ["git", "-C", str(kernel), "apply", "--recount", "--ignore-space-change", "--ignore-whitespace"]
@@ -175,7 +231,10 @@ def integrate(kernel, reference, legacy):
     fdinfo.write_bytes(vendor_fdinfo(fdinfo.read_text(encoding="utf-8")).encode())
     for name in module.HOOKS:
         path = kernel / name
-        path.write_bytes(module.native_hooks(name, path.read_text(encoding="utf-8")).encode())
+        prepared = module.native_hooks(name, path.read_text(encoding="utf-8"))
+        if name == "fs/exec.c":
+            prepared = exec_preinit(prepared)
+        path.write_bytes(prepared.encode())
     path = kernel / "fs/namei.c"
     path.write_bytes(once(path.read_text(encoding="utf-8"),
                          "static int filename_lookup(int dfd, struct filename *name, unsigned flags,",

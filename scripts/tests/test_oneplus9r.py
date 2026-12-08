@@ -25,6 +25,101 @@ VENDOR = os.environ.get("ONEPLUS9R_TEST_VENDOR")
 
 
 class ContractTests(unittest.TestCase):
+    def legacy_exec(self):
+        return ("#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n"
+                "extern int ksu_handle_execveat(int *, struct filename **, void *, void *, int *);\n#endif\n\n"
+                "static int do_execveat_common(int fd, struct filename *filename,\n"
+                "\t\t\t      struct user_arg_ptr argv,\n"
+                "\t\t\t      struct user_arg_ptr envp,\n"
+                "\t\t\t      int flags)\n{\n#ifdef CONFIG_KSU_SUSFS\n"
+                "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n"
+                "\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);\n}\n")
+
+    def test_preinit_uses_a_separate_filename_for_the_consuming_exec(self):
+        fixed = target.exec_preinit(self.legacy_exec())
+        self.assertIn("preinit_filename = getname_kernel(filename->name);", fixed)
+        self.assertIn("ksu_setup_preinit_file(&preinit_filename, &argv)", fixed)
+        self.assertIn("__do_execve_file(fd, preinit_filename, argv, envp, flags, NULL)", fixed)
+        self.assertNotIn("ksu_setup_preinit_file(&filename,", fixed)
+        self.assertEqual(fixed.count("ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);"), 1)
+        self.assertEqual(target.exec_preinit(fixed), fixed)
+
+    def test_preinit_is_restricted_to_pid1_plain_init_exec(self):
+        fixed = target.exec_preinit(self.legacy_exec())
+        for guard in ("current->pid == 1", "fd == AT_FDCWD", "flags == 0", "!IS_ERR(filename)",
+                      '!strcmp(filename->name, "/system/bin/init")'):
+            self.assertIn(guard, fixed)
+        self.assertLess(fixed.index("!IS_ERR(filename)"), fixed.index("getname_kernel(filename->name)"))
+
+    def test_preinit_fallback_closes_even_fd_zero_and_keeps_original_init(self):
+        fixed = target.exec_preinit(self.legacy_exec())
+        self.assertIn("if (preinit_fd >= 0)", fixed)
+        self.assertIn("if (retval < 0)", fixed)
+        self.assertIn("if (!signal_pending(current))", fixed)
+        self.assertNotIn("fatal_signal_pending(current)", fixed)
+        close = fixed.index("__close_fd(current->files, preinit_fd);")
+        fallback = fixed.index("return __do_execve_file(fd, filename, argv, envp, flags, NULL);", close)
+        release = fixed.index("putname(filename);", fallback)
+        self.assertLess(close, fallback)
+        self.assertLess(fallback, release)
+        self.assertNotIn("ksu_preinit_handle_post_execveat(", fixed)
+        self.assertEqual(fixed.count("putname(preinit_filename);"), 1)
+
+    def test_preinit_error_cleanup_is_not_conditional_on_retry(self):
+        fixed = target.exec_preinit(self.legacy_exec())
+        execute = fixed.index("retval = __do_execve_file(fd, preinit_filename,")
+        error = fixed.index("if (retval < 0)", execute)
+        close = fixed.index("__close_fd(current->files, preinit_fd);", error)
+        retry = fixed.index("if (!signal_pending(current))", error)
+        self.assertLess(error, close)
+        self.assertLess(close, retry)
+        self.assertNotIn("retval < 0 && !signal_pending", fixed)
+
+    def test_preinit_exec_rebuilds_a_terminated_path_from_the_returned_fd(self):
+        fixed = target.exec_preinit(self.legacy_exec())
+        setup = fixed.index("ksu_setup_preinit_file(&preinit_filename, &argv)")
+        release = fixed.index("putname(preinit_filename);", setup)
+        rebuild = fixed.index('snprintf(preinit_path, sizeof(preinit_path), "/proc/self/fd/%d", preinit_fd);')
+        copy = fixed.index("preinit_filename = getname_kernel(preinit_path);", rebuild)
+        execute = fixed.index("__do_execve_file(fd, preinit_filename, argv, envp, flags, NULL)", copy)
+        self.assertLess(setup, release)
+        self.assertLess(release, rebuild)
+        self.assertLess(copy, execute)
+        self.assertIn("if (IS_ERR(preinit_filename)) {\n\t\t\t\t\t__close_fd", fixed)
+
+    def test_preinit_partial_duplicate_and_drifted_hooks_fail_closed(self):
+        original = self.legacy_exec()
+        fixed = target.exec_preinit(original)
+        for source in (original + "extern int ksu_setup_preinit_file(void);\n", fixed + fixed,
+                       fixed.replace("__close_fd(current->files, preinit_fd);", "/* missing cleanup */"),
+                       original.replace("\treturn __do_execve_file(", "\treturn changed_exec(")):
+            with self.subTest(source=source[:80]), self.assertRaises(ValueError):
+                target.exec_preinit(source)
+
+    def test_preinit_call_is_required_in_the_compiled_exec_object(self):
+        build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
+        self.assertIn("llvm-objdump -r out/fs/exec.o", build)
+        self.assertIn("R_AARCH64_CALL26[[:space:]]+ksu_setup_preinit_file", build)
+        self.assertIn("ONEPLUS9R_PREINIT_EXEC_REFERENCE=PASS", build)
+        self.assertLess(build.index("ONEPLUS9R_PREINIT_EXEC_REFERENCE=PASS"),
+                        build.index('make "${args[@]}" -j"$(nproc)" Image'))
+
+    def test_image_only_is_opt_in_and_skips_ak3_packaging(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/kernel-oneplus9r.yml").read_text())
+        events = workflow.get("on", workflow.get(True))
+        option = events["workflow_dispatch"]["inputs"]["image_only"]
+        self.assertEqual(option["type"], "boolean")
+        self.assertFalse(option["default"])
+        steps = workflow["jobs"]["build-oneplus9r"]["steps"]
+        checkout = next(step for step in steps if step["name"] == "Check out fixed upstream AnyKernel3")
+        self.assertIn("!inputs.image_only", checkout["if"])
+        build = (ROOT / "scripts/build_oneplus9r.sh").read_text()
+        mode = build.index('if [ "${ONEPLUS9R_IMAGE_ONLY:-0}" = 1 ]; then')
+        image = build.index('cp out/arch/arm64/boot/Image "$DIST_ROOT/Image"', mode)
+        package = build.index('oneplus9r.py" package', mode)
+        self.assertLess(image, build.index("\nelse\n", mode))
+        self.assertLess(build.index("\nelse\n", mode), package)
+
     def valid_config(self):
         fragment = (ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8")
         hardware = ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
@@ -270,6 +365,56 @@ class RealSourceTests(unittest.TestCase):
             result = module.native_hooks(name, source)
             self.assertEqual(result.count(call), 1, name)
             self.assertLess(result.index("extern int " + call.split("(")[0]), result.index(call), name)
+
+    def test_preinit_applies_to_exact_cn605_without_changing_inner_exec(self):
+        module = target.helpers(Path(LEGACY))
+        source = subprocess.check_output(["git", "-C", SOURCE, "show", "HEAD:fs/exec.c"]).decode()
+        legacy = module.native_hooks("fs/exec.c", source)
+        fixed = target.exec_preinit(legacy)
+        self.assertEqual(target.exec_preinit(fixed), fixed)
+        inner = source[source.index("static int __do_execve_file("):source.index("static int do_execveat_common(")]
+        self.assertIn(inner, fixed)
+        self.assertIn("#include <linux/fdtable.h>", fixed)
+        self.assertIn("#include <linux/sched/signal.h>", fixed)
+        self.assertIn("if (retval < 0 && !bprm->mm)", source)
+        self.assertIn("force_sigsegv(SIGSEGV, current);", source)
+        for call in ("do_execveat_common(AT_FDCWD, filename, argv, envp, 0);",
+                     "do_execveat_common(fd, filename, argv, envp, flags);"):
+            self.assertEqual(fixed.count(call), source.count(call))
+
+    def test_complete_real_source_integration_requires_preinit_and_is_idempotent(self):
+        target.identity(Path(SOURCE), target.KERNEL)
+        module = target.helpers(Path(LEGACY))
+        reference = Path(REFERENCE)
+        raw = (reference / "Patches/Patch/susfs_patch_to_4.19.patch").read_bytes().replace(b"\r\n", b"\n")
+        names = {name.decode() for name in re.findall(rb"^--- a/(.+)$", target.adapt_patch(raw), re.M)}
+        names.update(module.HOOKS)
+        names.update(("fs/namei.c", "arch/arm64/kernel/vdso32/Makefile"))
+        real_identity = target.identity
+        with tempfile.TemporaryDirectory() as directory:
+            kernel = Path(directory)
+            subprocess.run(["git", "init", "-q", str(kernel)], check=True)
+            for name in names:
+                path = kernel / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(subprocess.check_output(["git", "-C", SOURCE, "show", "HEAD:" + name]))
+
+            def fixture_identity(path, expected):
+                if path == kernel:
+                    self.assertEqual(expected, target.KERNEL)
+                else:
+                    real_identity(path, expected)
+
+            with patch.object(target, "identity", side_effect=fixture_identity):
+                target.integrate(kernel, reference, Path(LEGACY))
+                first = {name: (kernel / name).read_bytes() for name in names}
+                target.integrate(kernel, reference, Path(LEGACY))
+                self.assertEqual(first, {name: (kernel / name).read_bytes() for name in names})
+                exec_path = kernel / "fs/exec.c"
+                fixed = exec_path.read_text()
+                exec_path.write_text(fixed.replace("__close_fd(current->files, preinit_fd);", "/* broken */"))
+                with self.assertRaisesRegex(ValueError, "preinit hook"):
+                    target.verify(kernel, Path(LEGACY))
 
     def test_complete_susfs_patch_applies_to_pristine_official_files(self):
         reference = Path(REFERENCE)
