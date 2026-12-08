@@ -3,9 +3,10 @@
 ## Fixed inputs
 
 - Kernel: OnePlusOSS/android_kernel_oneplus_sm8250,
-  oneplus/sm8250_u_14.0.0_op9r, b339700f85cb393563c802733bc39cca2617190c.
+  oneplus/sm8250_u_14.0.0_op9r, 98d452cade9cddef5472fe96e878eebd5a3f61f7,
+  the official LE2100_14.0.0.605(CN01) synchronization commit.
 - Matching drivers/device trees: OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250,
-  same branch, aa8395c52848104591110306e9cb5cdb4ce55a7a.
+  same branch, 9f7e39681a3a0d2696624321aa458cb088f00b5c, matching CN605.
 - Native Pro: vring99/BakaSU, ccca6f1e2a58cd1a92f520b1ffcad8de4b21ff21,
   4.3.0 / 35345; the validated legacy AVTAB compatibility baseline.
 - Shared native 4.19 hook generator: vring99/bakasu-gki-builder,
@@ -90,6 +91,13 @@ comparison (143 mismatches). It is not approved for flashing. The official
 resolved config must keep DEBUG_FS and PAGE_OWNER disabled. The stock module
 CRC check must be repeated on this changed profile. Neither CI nor this config
 change alone proves that the remaining stock driver ABI and hardware match.
+
+The former official source pair b339700f/aa8395c5 names LE2101_2401(EX01),
+not the observed LE2100_605(CN01). It was therefore replaced with the exact
+official CN605 kernel/vendor pair above; Pro and integration helper pins remain
+unchanged. Public header trees are unchanged between these official revisions,
+so this provenance correction alone must not be claimed to resolve the CRC
+mismatches. Their configuration and feature environment still need comparison.
 
 ## Initial CI checkout failure
 

@@ -12,8 +12,9 @@ import subprocess
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-KERNEL = "b339700f85cb393563c802733bc39cca2617190c"
-VENDOR = "aa8395c52848104591110306e9cb5cdb4ce55a7a"
+KERNEL = "98d452cade9cddef5472fe96e878eebd5a3f61f7"
+VENDOR = "9f7e39681a3a0d2696624321aa458cb088f00b5c"
+ROM = "LE2100_14.0.0.605(CN01)"
 PRO = "ccca6f1e2a58cd1a92f520b1ffcad8de4b21ff21"
 LEGACY = "306bff362ba2fcca6baf070c77587edb186320d3"
 REFERENCE = "64fdd124a5c28c2e0d0ff31ffaf870b2074811c4"
@@ -238,7 +239,7 @@ def package(kernel, template, legacy, dist):
     installer = (ROOT / "packaging/oneplus9r/anykernel.sh").read_bytes().replace(b"\r\n", b"\n")
     files.update({"Image": image, "anykernel.sh": installer})
     files["package-info.json"] = (json.dumps({
-        "device_source_target": "OnePlus9R LE2100", "version": 35345, "version_name": "4.3.0",
+        "device_source_target": "OnePlus9R LE2100", "rom": ROM, "version": 35345, "version_name": "4.3.0",
         "kernel": "4.19.157", "kernel_release": RELEASE, "kernel_commit": KERNEL,
         "vendor_commit": VENDOR, "pro_commit": PRO, "susfs": "v2.4.0", "anykernel_commit": AK3,
         "module_sig_force": False, "module_modversions": True, "build_variant": "user",

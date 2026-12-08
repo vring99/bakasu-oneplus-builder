@@ -66,6 +66,7 @@ if [ -s out/Module.symvers ]; then cp out/Module.symvers "$DIST_ROOT/Module.symv
 {
   printf 'Device: OnePlus 9R LE2100; ColorOS 14 user source configuration\nKernel: '
   git rev-parse HEAD
+  printf 'Official ROM source: LE2100_14.0.0.605(CN01)\n'
   printf 'Vendor source: '
   git -C "$VENDOR_ROOT" rev-parse HEAD
   printf 'Kernel release: %s\nBakaSU Pro 4.3.0 / 35345: ' "$release"

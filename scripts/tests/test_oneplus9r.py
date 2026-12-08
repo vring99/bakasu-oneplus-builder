@@ -51,6 +51,11 @@ class ContractTests(unittest.TestCase):
         self.assertIn("--file fs/susfs.c --check", commands)
         self.assertNotIn("selinux_hide_susfs.c", commands)
 
+    def test_official_source_pair_matches_the_recorded_cn605_rom(self):
+        self.assertEqual(target.ROM, "LE2100_14.0.0.605(CN01)")
+        self.assertEqual(target.KERNEL, "98d452cade9cddef5472fe96e878eebd5a3f61f7")
+        self.assertEqual(target.VENDOR, "9f7e39681a3a0d2696624321aa458cb088f00b5c")
+
     def test_config_preserves_modversions_but_disables_forced_signatures(self):
         valid = self.valid_config()
         target.check_config(valid)
@@ -190,6 +195,7 @@ class ContractTests(unittest.TestCase):
                 self.assertFalse(metadata["module_sig_force"])
                 self.assertTrue(metadata["module_modversions"])
                 self.assertEqual(metadata["build_variant"], "user")
+                self.assertEqual(metadata["rom"], target.ROM)
                 self.assertFalse({"dtb", "dtbo", "boot.img", "vendor_boot.img"} & set(archive.namelist()))
                 for line in archive.read("payload.sha256").decode().splitlines():
                     digest, name = line.split("  ", 1)
@@ -198,6 +204,12 @@ class ContractTests(unittest.TestCase):
 
 @unittest.skipUnless(SOURCE and LEGACY and REFERENCE, "Pinned real source snapshots not supplied")
 class RealSourceTests(unittest.TestCase):
+    def test_pinned_source_commits_name_the_exact_cn605_rom(self):
+        for directory in (SOURCE, VENDOR):
+            if directory:
+                subject = subprocess.check_output(["git", "-C", directory, "show", "-s", "--format=%s", "HEAD"]).decode()
+                self.assertIn(target.ROM, subject)
+
     def test_official_user_build_disables_debugfs(self):
         profile = subprocess.check_output(["git", "-C", SOURCE, "show",
                                            "HEAD:arch/arm64/configs/vendor/debugfs.config"]).decode()

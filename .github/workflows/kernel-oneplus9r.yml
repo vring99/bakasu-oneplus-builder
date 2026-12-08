@@ -43,17 +43,17 @@ jobs:
           set -euo pipefail
           git init "$KERNEL_ROOT"
           git -C "$KERNEL_ROOT" remote add origin https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250.git
-          git -C "$KERNEL_ROOT" fetch --no-tags --depth=1 origin b339700f85cb393563c802733bc39cca2617190c
+          git -C "$KERNEL_ROOT" fetch --no-tags --depth=1 origin 98d452cade9cddef5472fe96e878eebd5a3f61f7
           git -C "$KERNEL_ROOT" checkout --detach FETCH_HEAD
-          test "$(git -C "$KERNEL_ROOT" rev-parse HEAD)" = b339700f85cb393563c802733bc39cca2617190c
+          test "$(git -C "$KERNEL_ROOT" rev-parse HEAD)" = 98d452cade9cddef5472fe96e878eebd5a3f61f7
       - name: Check out matching official vendor drivers and device trees
         run: |
           set -euo pipefail
           git init "$VENDOR_ROOT"
           git -C "$VENDOR_ROOT" remote add origin https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250.git
-          git -C "$VENDOR_ROOT" fetch --no-tags --depth=1 origin aa8395c52848104591110306e9cb5cdb4ce55a7a
+          git -C "$VENDOR_ROOT" fetch --no-tags --depth=1 origin 9f7e39681a3a0d2696624321aa458cb088f00b5c
           git -C "$VENDOR_ROOT" checkout --detach FETCH_HEAD
-          test "$(git -C "$VENDOR_ROOT" rev-parse HEAD)" = aa8395c52848104591110306e9cb5cdb4ce55a7a
+          test "$(git -C "$VENDOR_ROOT" rev-parse HEAD)" = 9f7e39681a3a0d2696624321aa458cb088f00b5c
       - name: Check out verified legacy native Pro integration helpers
         uses: actions/checkout@v6
         with:
