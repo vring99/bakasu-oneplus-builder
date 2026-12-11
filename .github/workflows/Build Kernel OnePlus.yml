@@ -1083,6 +1083,14 @@ jobs:
         if: inputs.BAKASU_VERSION == '35345' || inputs.BAKASU_VERSION == '35355'
         run: python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_proc_native.py" "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform"
 
+      - name: Complete upstream SUSFS kallsyms host-tool integration
+        if: env.KERNEL_VERSION != '6.18'
+        run: |
+          common="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
+          if grep -qx 'CONFIG_KSU_SUSFS=y' "$common/arch/arm64/configs/gki_defconfig"; then
+            python3 "$GITHUB_WORKSPACE/scripts/susfs_kallsyms.py" "$common"
+          fi
+
       - name: Repair native BakaSU Pro SUSFS type keys
         id: bakasu_susfs_type_keys
         if: fromJSON(inputs.BAKASU_VERSION) >= 35285 && env.KERNEL_VERSION != '6.18'
