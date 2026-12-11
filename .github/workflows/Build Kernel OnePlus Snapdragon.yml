@@ -278,13 +278,13 @@ jobs:
           - file: oneplus_ace_6t_Canary
             sched: false
             ipv6: true
-          - file: oneplus_15_Canary
+          - file: oneplus_15
             sched: false
             ipv6: true
-          - file: oneplus_15t_Canary
+          - file: oneplus_15t
             sched: false
             ipv6: true
-          - file: oneplus_pad_4_Canary
+          - file: oneplus_pad_4
             sched: false
             ipv6: true
 
