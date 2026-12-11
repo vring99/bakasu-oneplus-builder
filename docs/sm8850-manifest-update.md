@@ -29,3 +29,24 @@ Isolated retry branches limit the existing Snapdragon entry to the three
 initial rows or the one Pad 3 Pro row; neither is a full-release matrix. Successful jobs and
 artifacts from the original run remain valid. Pro stays pinned to
 `e0013c7274449a86d09b3f31bffd220fe11e00ec`, version 35355 / 4.3.0.
+
+## Unavailable Test-Harness Prebuilts
+
+The new XML files name a missing `ks-kernel.lnx.5.0.r3-rel` upstream branch
+for `asuite` and `tradefederation/prebuilts`. Direct fetches also rejected their
+fixed objects in the named CLO repositories; deleting only the upstream
+attribute was therefore not accepted as a fix.
+
+Current upstream Numbersf/Action-Build (SukiSU-Nova) explicitly excludes those
+two Android test-harness projects after `repo init` and before `repo sync`.
+Verified upstream commit: `af51d063a8d685d95609980116d6ed4fc82b43ae`,
+`.github/workflows/Build Kernel OnePlus.yml`, the two scoped `sed` exclusions.
+`scripts/prepare_sm8850_manifest.py` follows that same narrow exclusion,
+guarding the exact four target names, project names, paths, remote, bad upstream
+and observed fixed revisions. All other manifest nodes, including kernel,
+vendor modules, DTBs and actual build tools, are retained unchanged. Unknown
+revisions fail for review rather than being silently removed.
+
+This is a source-sync build-environment repair, not a Pro runtime change or a
+replacement kernel revision. It must be dispatched from the repair commit;
+rerunning the earlier workflow would not contain it.

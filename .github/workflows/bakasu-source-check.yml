@@ -5,6 +5,8 @@ on:
     branches: [codex/pro-35305, codex/35315-full-20261129, codex/35335-gki-20261203, codex/35345-full-20261205, codex/35355-full-20261211]
     paths:
       - scripts/checkout_bakasu.sh
+      - scripts/prepare_sm8850_manifest.py
+      - scripts/tests/test_sm8850_manifest.py
       - .github/workflows/bakasu-source-check.yml
       - .github/workflows/Build Kernel OnePlus MTK.yml
       - .github/workflows/Build Kernel OnePlus Snapdragon.yml
@@ -21,6 +23,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Verify SM8850 upstream manifest exclusions preserve kernel revisions
+        run: python3 -m unittest -v scripts.tests.test_sm8850_manifest
       - name: Verify upstream SUSFS kallsyms partial-hunk regression
         run: CC=clang python3 -m unittest -v scripts.tests.test_susfs_kallsyms
       - name: Verify exact source and native version

@@ -370,6 +370,7 @@ jobs:
           
           echo "使用$MANIFEST_REPO/$MANIFEST_REPO_NAME($MANIFEST_BRANCH)初始化仓库..."
           repo init -u "$BASE_URL" -b "$MANIFEST_BRANCH" -m "${FILE}.xml" --depth=1 --no-clone-bundle --no-tags
+          python3 "$GITHUB_WORKSPACE/scripts/prepare_sm8850_manifest.py" ".repo/manifests/${FILE}.xml" --target "$FILE"
           repo sync -c -j$(nproc) --no-clone-bundle --no-tags --force-sync
           
           KERNEL_REPOS=""
