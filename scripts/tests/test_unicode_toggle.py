@@ -50,10 +50,10 @@ class UnicodeToggleTests(unittest.TestCase):
         schema = (events(workflow)[event] or {}).get("inputs", {}).get("UNI")
         self.assertIsNotNone(schema, f"missing {event} Unicode toggle")
         self.assertEqual(schema["type"], "boolean")
-        self.assertIs(schema.get("default"), True)
+        self.assertIs(schema.get("default"), False)
         self.assertFalse(schema.get("required", False))
 
-    def test_both_builders_enable_unicode_by_default(self):
+    def test_both_builders_disable_unicode_by_default(self):
         for name in BUILDERS:
             with self.subTest(workflow=name):
                 self.assert_toggle_schema(self.workflows[name], "workflow_call")
