@@ -288,7 +288,7 @@ jobs:
             sched: false
             ipv6: true
 
-          - file: oneplus_pad_3_pro_Canary
+          - file: oneplus_pad_3_pro
             sched: false
             ipv6: true
 

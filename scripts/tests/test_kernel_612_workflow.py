@@ -11,7 +11,7 @@ TARGETS = {
     "oneplus_15",
     "oneplus_15t",
     "oneplus_pad_4",
-    "oneplus_pad_3_pro_Canary",
+    "oneplus_pad_3_pro",
     "oneplus_ace6_ultra_vring",
 }
 
@@ -56,12 +56,11 @@ class Kernel612WorkflowTests(unittest.TestCase):
         files = {row["file"] for row in rows}
         self.assertEqual(len(rows), 51)
         self.assertEqual(len(files), 51)
-        for name in ("oneplus_15", "oneplus_15t", "oneplus_pad_4"):
+        for name in ("oneplus_15", "oneplus_15t", "oneplus_pad_4", "oneplus_pad_3_pro"):
             self.assertIn(name, files)
             self.assertNotIn(name + "_Canary", files)
             self.assertIn({"file": name, "sched": False, "ipv6": True}, rows)
         self.assertIn("oneplus_ace_6t_Canary", files)
-        self.assertIn("oneplus_pad_3_pro_Canary", files)
 
 
 if __name__ == "__main__":
