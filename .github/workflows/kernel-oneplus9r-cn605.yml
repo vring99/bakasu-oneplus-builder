@@ -1,4 +1,4 @@
-name: OnePlus 9R LE2100 CN605 source baseline
+name: OnePlus 9R LE2100 CN605 r2 build control
 
 on:
   push:
@@ -8,6 +8,9 @@ on:
       - scripts/oneplus9r.py
       - scripts/build_oneplus9r.sh
       - scripts/tests/test_oneplus9r_baseline.py
+      - config/oneplus9r-cn605.x509.pem
+      - config/oneplus9r-cn605-module-imports.tsv
+      - scripts/oneplus9r_r2.py
 
 permissions:
   contents: read
@@ -24,7 +27,7 @@ jobs:
       ONEPLUS9R_PROFILE: cn605
       KERNEL_ROOT: ${{ github.workspace }}/kernel/msm-4.19
       VENDOR_ROOT: ${{ github.workspace }}/oplus-source
-      TOOLCHAIN_ROOT: ${{ github.workspace }}/proton-clang
+      R2_ROOT: ${{ github.workspace }}/reference-r2
       DIST_ROOT: ${{ github.workspace }}/dist-oneplus9r
       KBUILD_BUILD_USER: vring
       KBUILD_BUILD_HOST: github-actions
@@ -34,43 +37,47 @@ jobs:
         with:
           path: builder
           persist-credentials: false
-      - name: Check out fixed official OnePlus 9R Android 14 kernel
+      - name: Check out r2 OnePlusOSS SM8250 kernel
         run: |
           set -euo pipefail
           git init "$KERNEL_ROOT"
           git -C "$KERNEL_ROOT" remote add origin https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250.git
-          git -C "$KERNEL_ROOT" fetch --no-tags --depth=1 origin 98d452cade9cddef5472fe96e878eebd5a3f61f7
+          git -C "$KERNEL_ROOT" fetch --no-tags --depth=1 origin b339700f85cb393563c802733bc39cca2617190c
           git -C "$KERNEL_ROOT" checkout --detach FETCH_HEAD
-          test "$(git -C "$KERNEL_ROOT" rev-parse HEAD)" = 98d452cade9cddef5472fe96e878eebd5a3f61f7
-      - name: Check out matching official vendor drivers and device trees
+          test "$(git -C "$KERNEL_ROOT" rev-parse HEAD)" = b339700f85cb393563c802733bc39cca2617190c
+      - name: Check out matching r2 OnePlusOSS vendor source
         run: |
           set -euo pipefail
           git init "$VENDOR_ROOT"
           git -C "$VENDOR_ROOT" remote add origin https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250.git
-          git -C "$VENDOR_ROOT" fetch --no-tags --depth=1 origin 9f7e39681a3a0d2696624321aa458cb088f00b5c
+          git -C "$VENDOR_ROOT" fetch --no-tags --depth=1 origin aa8395c52848104591110306e9cb5cdb4ce55a7a
           git -C "$VENDOR_ROOT" checkout --detach FETCH_HEAD
-          test "$(git -C "$VENDOR_ROOT" rev-parse HEAD)" = 9f7e39681a3a0d2696624321aa458cb088f00b5c
-      - name: Check out fixed Proton Clang
+          test "$(git -C "$VENDOR_ROOT" rev-parse HEAD)" = aa8395c52848104591110306e9cb5cdb4ce55a7a
+      - name: Check out the validated r2 profile and compatibility files
         uses: actions/checkout@v6
         with:
-          repository: kdrag0n/proton-clang
-          ref: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
-          path: proton-clang
+          repository: daxiaamu/ReSukiSU-OnePlus-Legacy
+          ref: 6b5dab134488e8dd2ad3a3124ec190615ada1951
+          path: reference-r2
           persist-credentials: false
-      - name: Install build dependencies and restore official source layout
+          sparse-checkout: |
+            devices
+            patches
+            configs/stock/oneplus-9r
+            compat/module-certificates/oneplus-9r
+            compat/sm8250/oneplus-9r
+            scripts
+      - name: Install Ubuntu Clang 14 and GNU cross tools
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev libtinfo5 device-tree-compiler python3 python3-yaml
-          cp -a "$VENDOR_ROOT/vendor" "$GITHUB_WORKSPACE/vendor"
-          cp -a "$VENDOR_ROOT/device" "$GITHUB_WORKSPACE/device"
-          cp -a "$VENDOR_ROOT/kernel/msm-4.19/techpack/." "$KERNEL_ROOT/techpack/"
-          test -d "$KERNEL_ROOT/arch/arm64/boot/dts/vendor"
-          test -d "$KERNEL_ROOT/drivers/input/touchscreen/oplus_touchscreen"
-          test -d "$KERNEL_ROOT/techpack/display"
+          sudo apt-get install -y clang-14 llvm-14 lld-14 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu build-essential bc bison flex libssl-dev libelf-dev libtinfo5 \
+            protobuf-c-compiler libprotobuf-c-dev dwarves device-tree-compiler python3 python3-yaml
       - name: Test baseline isolation and configuration checks
         env:
           CN605_TEST_SOURCE: ${{ env.KERNEL_ROOT }}
+          CN605_TEST_REFERENCE: ${{ env.R2_ROOT }}
         run: python3 -m unittest discover -s builder/scripts/tests -p test_oneplus9r_baseline.py -v
       - name: Build CN605 user Image and validate configuration and symbols
         run: |
@@ -79,7 +86,7 @@ jobs:
       - name: Export raw Image and build evidence
         uses: actions/upload-artifact@v4
         with:
-          name: OnePlus9R-LE2100-CN605-4.19.157-user-baseline-Image
+          name: OnePlus9R-LE2100-CN605-4.19.157-r2-control-Image
           path: dist-oneplus9r/
           compression-level: 0
           if-no-files-found: error

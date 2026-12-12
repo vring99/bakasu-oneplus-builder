@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import ssl
 import stat
 import subprocess
 import zipfile
@@ -21,6 +22,8 @@ REFERENCE = "64fdd124a5c28c2e0d0ff31ffaf870b2074811c4"
 PATCH_SHA = "0b0b1f5ce1b4a9ea2fb801e619a13ebc4097f1d42deed7205376b74040bc47fd"
 AK3 = "41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
 RELEASE = "4.19.157-perf+"
+CN605_CERT = "oneplus9r-cn605.x509.pem"
+CN605_CERT_SHA256 = "b87123371503a25b13bbc510e611d6780be1e5a9295cf8f886fb3372fb25bcfd"
 PACKAGE = "35345-OnePlus9R-4.19.157-bakasupro-SUSFS-AnyKernel3.zip"
 VENDOR_PROTOTYPES = {
     "techpack/display/oplus/oplus_display_panel.c": ("void __exit oplus_display_panel_exit", "void"),
@@ -274,7 +277,7 @@ def check_config(text, *, baseline=False):
         required = {"CONFIG_" + name: "y" for name in (
             "MODULE_SIG", "MODULE_SIG_FORCE", "MODULE_SIG_SHA512", "SECURITY",
             "SECURITY_SELINUX", "SECCOMP")}
-        required.update({"CONFIG_LOCALVERSION": '"-perf"', "CONFIG_LOCALVERSION_AUTO": "n"})
+        required.update({"CONFIG_LOCALVERSION": '"-perf+"', "CONFIG_LOCALVERSION_AUTO": "n"})
         for key in values:
             if key.startswith(("CONFIG_KSU", "CONFIG_SUSFS", "CONFIG_KPM", "CONFIG_SUKISU")):
                 required[key] = "n"
@@ -297,14 +300,59 @@ def check_baseline_symbols(text):
         raise ValueError("Unexpected third-party symbols in baseline System.map")
 
 
-def prepare_baseline(kernel, vendor):
-    identity(kernel, KERNEL)
-    identity(vendor, VENDOR)
-    for name in ("KernelSU", "drivers/kernelsu", "include/linux/susfs.h", "fs/susfs.c", "out"):
-        if (kernel / name).exists() or (kernel / name).is_symlink():
-            raise ValueError(f"Baseline requires a fresh official checkout: {name}")
-    vdso = kernel / "arch/arm64/kernel/vdso32/Makefile"
-    vdso.write_bytes(compat_assembler(vdso.read_text(encoding="utf-8")).encode())
+def cn605_certificate(pem):
+    # Require exactly the public module signer from the factory CN605 Image.
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    if (hashlib.sha256(der).hexdigest() != CN605_CERT_SHA256 or
+            ssl.DER_cert_to_PEM_cert(der) != pem):
+        raise ValueError("Unexpected CN605 public module certificate")
+    return der
+
+
+def check_cn605_runtime(text):
+    values = config_values(text)
+    for option in ("SYSTEM_TRUSTED_KEYRING", "MODULE_SIG_FORCE", "FS_ENCRYPTION",
+                   "FS_ENCRYPTION_INLINE_CRYPT", "BLK_INLINE_ENCRYPTION", "F2FS_FS",
+                   "SCSI_UFS_CRYPTO", "SCSI_UFS_CRYPTO_QTI", "TOUCHPANEL_SYNAPTICS_TCM_ONCELL"):
+        if values.get("CONFIG_" + option) != "y":
+            raise ValueError(f"Missing CN605 runtime option: CONFIG_{option}")
+    if values.get("CONFIG_SYSTEM_TRUSTED_KEYS") != f'"certs/{CN605_CERT}"':
+        raise ValueError("CN605 factory module signer was not selected")
+
+
+def check_cn605_cert_list(image, system_map, build_der, vendor_der):
+    # certs/system_certificates.S emits the generated signer followed by
+    # x509_certificate_list. Check the linked list in Image, including its size.
+    if not build_der or hashlib.sha256(vendor_der).hexdigest() != CN605_CERT_SHA256:
+        raise ValueError("Missing or wrong CN605 certificate output")
+    locations = {}
+    for line in system_map.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[2] in ("_text", "system_certificate_list", "system_certificate_list_size"):
+            if fields[2] in locations:
+                raise ValueError("Duplicate certificate layout symbol")
+            locations[fields[2]] = int(fields[0], 16)
+    if len(locations) != 3:
+        raise ValueError("Missing CN605 certificate layout symbols")
+    start = locations["system_certificate_list"] - locations["_text"]
+    size_off = locations["system_certificate_list_size"] - locations["_text"]
+    expected = build_der + vendor_der
+    if not (0 <= start < start + len(expected) <= size_off <= len(image) - 8 and
+            image[size_off:size_off+8] == len(expected).to_bytes(8, "little") and
+            image[start:start+len(expected)] == expected):
+        raise ValueError("Linked CN605 certificate list does not match both signers")
+
+
+def audit_baseline(out):
+    system_map = (out / "System.map").read_text(encoding="utf-8")
+    check_baseline_symbols(system_map)
+    image = (out / "arch/arm64/boot/Image").read_bytes()
+    if image[56:60] != b"ARM\x64" or b"Linux version 4.19.157-perf+ " not in image:
+        raise ValueError("Unexpected baseline ARM64 Image or release")
+    certs = out / "certs"
+    check_cn605_cert_list(image, system_map, (certs / "signing_key.x509").read_bytes(),
+                          (certs / "x509_certificate_list").read_bytes())
+    print(f"CN605 factory module certificate in linked Image: {CN605_CERT_SHA256}")
 
 
 def package(kernel, template, legacy, dist):
@@ -351,10 +399,8 @@ def package(kernel, template, legacy, dist):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("integrate", "check", "vendor", "gsi", "environment", "config",
-                                            "baseline-prepare", "baseline-config", "baseline-audit", "package"))
+    parser.add_argument("command", choices=("integrate", "check", "vendor", "gsi", "environment", "config", "package"))
     parser.add_argument("--kernel", type=Path, required=True)
-    parser.add_argument("--vendor", type=Path)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--legacy", type=Path)
     parser.add_argument("--ak3", type=Path)
@@ -364,18 +410,8 @@ if __name__ == "__main__":
         integrate(args.kernel, args.reference, args.legacy)
     elif args.command == "check":
         verify(args.kernel, args.legacy)
-    elif args.command == "baseline-prepare":
-        if not args.vendor:
-            parser.error("baseline-prepare requires --vendor")
-        prepare_baseline(args.kernel, args.vendor)
-    elif args.command in ("config", "baseline-config", "baseline-audit"):
-        check_config((args.kernel / "out/.config").read_text(encoding="utf-8"),
-                     baseline=args.command != "config")
-        if args.command == "baseline-audit":
-            check_baseline_symbols((args.kernel / "out/System.map").read_text(encoding="utf-8"))
-            image = (args.kernel / "out/arch/arm64/boot/Image").read_bytes()
-            if image[56:60] != b"ARM\x64" or b"Linux version 4.19.157-perf+ " not in image:
-                raise ValueError("Unexpected baseline ARM64 Image or release")
+    elif args.command == "config":
+        check_config((args.kernel / "out/.config").read_text(encoding="utf-8"))
     elif args.command == "vendor":
         prepare_vendor(args.kernel)
     elif args.command == "gsi":
