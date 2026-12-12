@@ -30,7 +30,61 @@ def partial_patch(root):
     return source
 
 
+def legacy_patch(root):
+    scripts = root / "scripts"
+    scripts.mkdir()
+    source = scripts / "kallsyms.c"
+    shutil.copyfile(FIXTURE / "kallsyms-5.15.137.c", source)
+    patch = (FIXTURE / "susfs-kallsyms-5.15.patch").as_posix()
+    result = subprocess.run([BASH, "-c", 'patch -p1 < "$1"', "fixture", patch],
+                            cwd=root, capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError("Real 5.15 patch reproduction changed: " + result.stdout + result.stderr)
+    return source
+
+
 class KallsymsTests(unittest.TestCase):
+    def test_complete_argv_style_filter_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = legacy_patch(Path(directory)).read_text()
+            self.assertNotIn("getopt_long", source)
+            self.assertIn('strcmp(argv[i], "--ksu-susfs-symbol-hide") == 0', source)
+            self.assertEqual(TRANSFORM(source), source)
+
+    def test_duplicate_argv_option_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = legacy_patch(Path(directory)).read_text()
+            row = re.search(r'else if \(strcmp\(argv\[i\], "--ksu-susfs-symbol-hide"\) == 0\)\s*'
+                            r'ksu_susfs_symbol_hide = 1;', source)[0]
+            with self.assertRaises(ValueError):
+                TRANSFORM(source.replace(row, row + "\n\t\t\t" + row))
+
+    @unittest.skipUnless(CC, "host C compiler not supplied")
+    def test_complete_argv_filter_compiles_and_preserves_both_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = legacy_patch(root)
+            source.write_text(TRANSFORM(source.read_text()))
+            executable = root / "kallsyms"
+            subprocess.run([CC, "-O2", str(source), "-o", str(executable)],
+                           check=True, capture_output=True)
+            symbols = ("0000000000001000 T _text\n"
+                       "0000000000001000 T _stext\n"
+                       "0000000000001010 T ordinary_symbol\n"
+                       "0000000000001020 T ksu_handle_execveat\n"
+                       "0000000000001030 T _etext\n")
+            counts = []
+            for enabled in (False, True):
+                arguments = [str(executable), "--all-symbols"]
+                if enabled:
+                    arguments.append("--ksu-susfs-symbol-hide")
+                result = subprocess.run(arguments, input=symbols, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                count = result.stdout.split("kallsyms_num_syms:\n", 1)[1].splitlines()[0]
+                counts.append(int(re.search(r"\.long\s+(\d+)", count)[1]))
+            self.assertGreater(counts[1], 0)
+            self.assertEqual(counts[0] - counts[1], 1)
+
     def test_real_partial_patch_gets_declaration_option_and_help(self):
         with tempfile.TemporaryDirectory() as directory:
             path = partial_patch(Path(directory))

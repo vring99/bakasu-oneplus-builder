@@ -1,4 +1,4 @@
-"""Complete two upstream SUSFS kallsyms hunks on pre-lto-clang hosts."""
+"""Complete partial GNU-option hunks and preserve fully patched argv parsers."""
 
 from pathlib import Path
 import re
@@ -26,6 +26,9 @@ def transform(source):
     option = re.findall(
         r'\{"ksu-susfs-symbol-hide",\s*no_argument,\s*&ksu_susfs_symbol_hide,\s*1\}',
         source)
+    option.extend(re.findall(
+        r'else if \(strcmp\(argv\[i\], "--ksu-susfs-symbol-hide"\) == 0\)\s*'
+        r'ksu_susfs_symbol_hide = 1;', source))
     if len(option) > 1:
         raise ValueError("Duplicate SUSFS kallsyms option")
     if not option:

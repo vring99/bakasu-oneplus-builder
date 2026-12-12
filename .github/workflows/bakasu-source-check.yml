@@ -6,6 +6,9 @@ on:
     paths:
       - scripts/checkout_bakasu.sh
       - scripts/prepare_sm8850_manifest.py
+      - scripts/susfs_kallsyms.py
+      - scripts/tests/test_susfs_kallsyms.py
+      - scripts/tests/fixtures/susfs-kallsyms/**
       - scripts/tests/test_sm8850_manifest.py
       - .github/workflows/bakasu-source-check.yml
       - .github/workflows/Build Kernel OnePlus MTK.yml
