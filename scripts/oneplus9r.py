@@ -268,9 +268,18 @@ def native_environment(text):
     return {name: values[name] for name in ["OPLUS_NATIVE_FEATURE_SET", *names]}
 
 
-def check_config(text):
+def check_config(text, *, baseline=False):
     values = config_values(text)
-    required = config_values((ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8"))
+    if baseline:
+        required = {"CONFIG_" + name: "y" for name in (
+            "MODULE_SIG", "MODULE_SIG_FORCE", "MODULE_SIG_SHA512", "SECURITY",
+            "SECURITY_SELINUX", "SECCOMP")}
+        required.update({"CONFIG_LOCALVERSION": '"-perf"', "CONFIG_LOCALVERSION_AUTO": "n"})
+        for key in values:
+            if key.startswith(("CONFIG_KSU", "CONFIG_SUSFS", "CONFIG_KPM", "CONFIG_SUKISU")):
+                required[key] = "n"
+    else:
+        required = config_values((ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8"))
     required.update({"CONFIG_" + name: "y" for name in
                      ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
                       "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS")})
@@ -279,6 +288,23 @@ def check_config(text):
               for key, value in required.items() if values.get(key, "n") != value]
     if errors:
         raise ValueError("9R resolved config mismatch:\n" + "\n".join(errors))
+
+
+def check_baseline_symbols(text):
+    if not re.search(r" [Tt] start_kernel$", text, re.M):
+        raise ValueError("Missing start_kernel in baseline System.map")
+    if re.search(r"(?<![a-z0-9])(?:ksu|susfs|sukisu)_", text, re.I):
+        raise ValueError("Unexpected third-party symbols in baseline System.map")
+
+
+def prepare_baseline(kernel, vendor):
+    identity(kernel, KERNEL)
+    identity(vendor, VENDOR)
+    for name in ("KernelSU", "drivers/kernelsu", "include/linux/susfs.h", "fs/susfs.c", "out"):
+        if (kernel / name).exists() or (kernel / name).is_symlink():
+            raise ValueError(f"Baseline requires a fresh official checkout: {name}")
+    vdso = kernel / "arch/arm64/kernel/vdso32/Makefile"
+    vdso.write_bytes(compat_assembler(vdso.read_text(encoding="utf-8")).encode())
 
 
 def package(kernel, template, legacy, dist):
@@ -325,8 +351,10 @@ def package(kernel, template, legacy, dist):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("integrate", "check", "vendor", "gsi", "environment", "config", "package"))
+    parser.add_argument("command", choices=("integrate", "check", "vendor", "gsi", "environment", "config",
+                                            "baseline-prepare", "baseline-config", "baseline-audit", "package"))
     parser.add_argument("--kernel", type=Path, required=True)
+    parser.add_argument("--vendor", type=Path)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--legacy", type=Path)
     parser.add_argument("--ak3", type=Path)
@@ -336,8 +364,18 @@ if __name__ == "__main__":
         integrate(args.kernel, args.reference, args.legacy)
     elif args.command == "check":
         verify(args.kernel, args.legacy)
-    elif args.command == "config":
-        check_config((args.kernel / "out/.config").read_text(encoding="utf-8"))
+    elif args.command == "baseline-prepare":
+        if not args.vendor:
+            parser.error("baseline-prepare requires --vendor")
+        prepare_baseline(args.kernel, args.vendor)
+    elif args.command in ("config", "baseline-config", "baseline-audit"):
+        check_config((args.kernel / "out/.config").read_text(encoding="utf-8"),
+                     baseline=args.command != "config")
+        if args.command == "baseline-audit":
+            check_baseline_symbols((args.kernel / "out/System.map").read_text(encoding="utf-8"))
+            image = (args.kernel / "out/arch/arm64/boot/Image").read_bytes()
+            if image[56:60] != b"ARM\x64" or b"Linux version 4.19.157-perf+ " not in image:
+                raise ValueError("Unexpected baseline ARM64 Image or release")
     elif args.command == "vendor":
         prepare_vendor(args.kernel)
     elif args.command == "gsi":
