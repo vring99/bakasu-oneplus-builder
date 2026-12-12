@@ -2,8 +2,9 @@
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
@@ -11,9 +12,25 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import oneplus9r as target
 import oneplus9r_r2 as r2
+import oneplus9r_cn605_pro as pro
 
 
 class CN605Pro(unittest.TestCase):
+    def test_generated_headers_precede_pro_objects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            first = call("-j4", "init/version.o", "security/selinux/avc.o")
+            for name in ("include/generated/compile.h", "security/selinux/flask.h", "security/selinux/av_permissions.h"):
+                make = Mock()
+                with self.assertRaisesRegex(ValueError, "prerequisite"):
+                    pro.build_objects(make, out, "-j4")
+                self.assertEqual(make.call_args_list, [first])
+                (out / name).parent.mkdir(parents=True, exist_ok=True)
+                (out / name).write_text("fixture")
+            make = Mock()
+            pro.build_objects(make, out, "-j4")
+            self.assertEqual(make.call_args_list, [first, call("-j4", "fs/exec.o", "fs/susfs.o", "drivers/kernelsu/")])
+
     def test_only_dedicated_pro_branch(self):
         text = (ROOT / ".github/workflows/kernel-oneplus9r-cn605-pro.yml").read_text()
         flow = yaml.safe_load(text)

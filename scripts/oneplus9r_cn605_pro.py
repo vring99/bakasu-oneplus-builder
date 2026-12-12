@@ -39,6 +39,16 @@ def integrate(kernel, commit):
     target.verify(kernel, legacy)
 
 
+def build_objects(make, out, jobs):
+    # A direct drivers/kernelsu/ build skips the 4.19 init and SELinux prerequisites.
+    make(jobs, "init/version.o", "security/selinux/avc.o")
+    for name in ("include/generated/compile.h", "security/selinux/flask.h", "security/selinux/av_permissions.h"):
+        path = out / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing generated 4.19 prerequisite: {name}")
+    make(jobs, "fs/exec.o", "fs/susfs.o", "drivers/kernelsu/")
+
+
 def verify_objects(out, env):
     obj = out / "fs/exec.o"
     relocations = subprocess.check_output(["llvm-objdump", "-r", str(obj)], text=True, env=env)

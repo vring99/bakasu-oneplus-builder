@@ -204,8 +204,8 @@ def build():
         raise ValueError("Missing real GSI symbol version")
     make("-j" + str(os.cpu_count() or 2), "KBUILD_SYMTYPES=1", "net/oplus_modules/data_module/")
     if pro:
-        make("-j" + str(os.cpu_count() or 2), "fs/exec.o", "fs/susfs.o", "drivers/kernelsu/")
-        from oneplus9r_cn605_pro import verify_objects
+        from oneplus9r_cn605_pro import build_objects, verify_objects
+        build_objects(make, out, "-j" + str(os.cpu_count() or 2))
         verify_objects(out, env)
     make("-j" + str(os.cpu_count() or 2), "Image")
     release = (out / "include/config/kernel.release").read_text().strip()
