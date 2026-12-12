@@ -36,12 +36,12 @@ class CN605Pro(unittest.TestCase):
         flow = yaml.safe_load(text)
         events = flow.get("on", flow.get(True))
         self.assertEqual(list(events), ["push"])
-        self.assertEqual(events["push"]["branches"], ["codex/oneplus9r-cn605-pro"])
+        self.assertEqual(events["push"]["branches"], [r2.SIG_CONTROL_BRANCH])
         self.assertEqual(flow["permissions"], {"contents": "read"})
         self.assertEqual(list(flow["jobs"]), ["pro"])
         job = flow["jobs"]["pro"]
         self.assertNotIn("strategy", job)
-        self.assertEqual(job["env"]["ONEPLUS9R_PROFILE"], "cn605-pro")
+        self.assertEqual(job["env"]["ONEPLUS9R_PROFILE"], "cn605-pro-sig-control")
         self.assertNotIn("BAKASU_DEPLOY_KEY", job["env"])
         authorized = [step for step in job["steps"] if "secrets." in str(step)]
         self.assertEqual(len(authorized), 1)
@@ -79,6 +79,35 @@ class CN605Pro(unittest.TestCase):
                                          "GITHUB_REF": ref}):
                 with self.assertRaises(SystemExit):
                     r2.build()
+
+    def test_signature_control_cannot_run_on_normal_branch(self):
+        for branch in ("main", "codex/oneplus9r-cn605-pro", "codex/oneplus9r-cn605-baseline"):
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "ONEPLUS9R_PROFILE": "cn605-pro-sig-control",
+                                         "GITHUB_REF": "refs/heads/" + branch}):
+                with self.assertRaises(SystemExit):
+                    r2.build()
+        with self.assertRaises(ValueError):
+            target.check_config("", baseline=True, sig_control=True)
+
+    @unittest.skipUnless(os.environ.get("CN605_TEST_REFERENCE"), "r2 stock config unavailable")
+    def test_only_force_changes(self):
+        base = r2.pro_config(r2.stock_config(Path(os.environ["CN605_TEST_REFERENCE"])))
+        trial = r2.signature_control(base)
+        target.check_config(trial, cn605_pro=True, sig_control=True)
+        target.check_cn605_runtime(trial, sig_control=True)
+        self.assertEqual(target.once(trial, r2.FORCE_OFF, r2.FORCE_ON), base)
+        self.assertIn("CONFIG_MODULE_SIG=y\n", trial)
+        with self.assertRaises(ValueError):
+            target.check_cn605_runtime(trial)
+        with self.assertRaises(ValueError):
+            r2.signature_control(trial)
+        with self.assertRaises(ValueError):
+            r2.signature_control(base + r2.FORCE_ON)
+        with self.assertRaises(ValueError):
+            target.check_config(trial.replace("CONFIG_MODULE_SIG=y", "CONFIG_MODULE_SIG=n"),
+                                cn605_pro=True, sig_control=True)
+        with self.assertRaisesRegex(ValueError, "Additional config changes"):
+            r2.runtime_check(trial + "CONFIG_EXTRA_OPTION=y\n", pro=True, sig_control=True)
 
     def test_unknown_mix_rejected(self):
         with self.assertRaises(ValueError):

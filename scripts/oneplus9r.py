@@ -271,10 +271,12 @@ def native_environment(text):
     return {name: values[name] for name in ["OPLUS_NATIVE_FEATURE_SET", *names]}
 
 
-def check_config(text, *, baseline=False, cn605_pro=False):
+def check_config(text, *, baseline=False, cn605_pro=False, sig_control=False):
     values = config_values(text)
     if baseline and cn605_pro:
         raise ValueError("Conflicting 9R profiles")
+    if sig_control and not cn605_pro:
+        raise ValueError("Module signature control requires the CN605 Pro profile")
     if baseline:
         required = {"CONFIG_" + name: "y" for name in (
             "MODULE_SIG", "MODULE_SIG_FORCE", "MODULE_SIG_SHA512", "SECURITY",
@@ -286,7 +288,7 @@ def check_config(text, *, baseline=False, cn605_pro=False):
     else:
         required = config_values((ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8"))
         if cn605_pro:
-            required.update({"CONFIG_LOCALVERSION": '"-perf+"', "CONFIG_MODULE_SIG_FORCE": "y",
+            required.update({"CONFIG_LOCALVERSION": '"-perf+"', "CONFIG_MODULE_SIG_FORCE": "n" if sig_control else "y",
                              "CONFIG_MODULE_SIG_SHA512": "y"})
     required.update({"CONFIG_" + name: "y" for name in
                      ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
@@ -314,9 +316,11 @@ def cn605_certificate(pem):
     return der
 
 
-def check_cn605_runtime(text):
+def check_cn605_runtime(text, *, sig_control=False):
     values = config_values(text)
-    for option in ("SYSTEM_TRUSTED_KEYRING", "MODULE_SIG_FORCE", "FS_ENCRYPTION",
+    if values.get("CONFIG_MODULE_SIG_FORCE") != ("n" if sig_control else "y"):
+        raise ValueError("Unexpected CN605 CONFIG_MODULE_SIG_FORCE")
+    for option in ("SYSTEM_TRUSTED_KEYRING", "FS_ENCRYPTION",
                    "FS_ENCRYPTION_INLINE_CRYPT", "BLK_INLINE_ENCRYPTION", "F2FS_FS",
                    "SCSI_UFS_CRYPTO", "SCSI_UFS_CRYPTO_QTI", "TOUCHPANEL_SYNAPTICS_TCM_ONCELL"):
         if values.get("CONFIG_" + option) != "y":

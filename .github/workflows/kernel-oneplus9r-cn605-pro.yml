@@ -1,8 +1,8 @@
-name: OnePlus 9R LE2100 CN605 Pro 35345 + SUSFS 2.4
+name: OnePlus 9R CN605 05 Pro 35345 + SUSFS 2.4 module signature control
 
 on:
   push:
-    branches: [codex/oneplus9r-cn605-pro]
+    branches: [codex/oneplus9r-cn605-pro-sig-control]
     paths:
       - .github/workflows/kernel-oneplus9r-cn605-pro.yml
       - scripts/oneplus9r.py
@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     env:
-      ONEPLUS9R_PROFILE: cn605-pro
+      ONEPLUS9R_PROFILE: cn605-pro-sig-control
       LEGACY_ROOT: ${{ github.workspace }}/legacy-builder
       SUSFS_ROOT: ${{ github.workspace }}/susfs-reference
       KERNEL_ROOT: ${{ github.workspace }}/kernel/msm-4.19
@@ -120,7 +120,7 @@ jobs:
       - name: Export raw Image and build evidence
         uses: actions/upload-artifact@v4
         with:
-          name: OnePlus9R-LE2100-CN605-4.19.157-Pro-35345-SUSFS-2.4-Image
+          name: OnePlus9R-LE2100-CN605-05-Pro-35345-SUSFS-2.4-SigForceOff-Image
           path: dist-oneplus9r/
           compression-level: 0
           if-no-files-found: error
@@ -128,7 +128,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: OnePlus9R-CN605-Pro-35345-failure
+          name: OnePlus9R-CN605-05-Pro-35345-failure
           path: |
             ${{ runner.temp }}/oneplus9r-cn605.log
             kernel/msm-4.19/out/.config

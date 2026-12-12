@@ -68,9 +68,23 @@ def stock_config(ref):
                        f'CONFIG_SYSTEM_TRUSTED_KEYS="certs/{target.CN605_CERT}"\n')
 
 
-def runtime_check(text, *, pro=False):
-    target.check_config(text, baseline=not pro, cn605_pro=pro)
-    target.check_cn605_runtime(text)
+SIG_CONTROL_BRANCH = "codex/oneplus9r-cn605-pro-sig-control"
+PRO04_CONFIG_SHA256 = "bcb86fe63eaa5528ff4e080bf1a914b913b455925c8b6ebaeb83ae0145032b0b"
+FORCE_ON = "CONFIG_MODULE_SIG_FORCE=y\n"
+FORCE_OFF = "# CONFIG_MODULE_SIG_FORCE is not set\n"
+
+
+def signature_control(text):
+    return target.once(text, FORCE_ON, FORCE_OFF)
+
+
+def runtime_check(text, *, pro=False, sig_control=False):
+    target.check_config(text, baseline=not pro, cn605_pro=pro, sig_control=sig_control)
+    target.check_cn605_runtime(text, sig_control=sig_control)
+    if sig_control:
+        restored = target.once(text, FORCE_OFF, FORCE_ON)
+        if digest(restored.encode()) != PRO04_CONFIG_SHA256:
+            raise ValueError("Additional config changes relative to 9R Pro run 49011333171")
     values = target.config_values(text)
     for name in ("LD_IS_LLD", "RELR", "TOOLS_SUPPORT_RELR", "COMPAT_VDSO", "GENERIC_COMPAT_VDSO",
                  "MSM_IDLE_STATS", "BALANCE_ANON_FILE_RECLAIM"):
@@ -123,7 +137,9 @@ def pro_config(base):
     return config
 
 
-def install_inputs(kernel, vendor, ref, *, pro=False):
+def install_inputs(kernel, vendor, ref, *, pro=False, sig_control=False):
+    if sig_control and not pro:
+        raise ValueError("Signature control is scoped to 9R Pro")
     pem = verify_reference(ref)
     forbidden = ("include/linux/susfs.h", "fs/susfs.c", "out", ".scmversion", "certs/" + target.CN605_CERT)
     for name in forbidden + (() if pro else ("KernelSU", "drivers/kernelsu")):
@@ -134,6 +150,8 @@ def install_inputs(kernel, vendor, ref, *, pro=False):
         from oneplus9r_cn605_pro import integrate
         integrate(kernel, KERNEL)
         config = pro_config(config)
+        if sig_control:
+            config = signature_control(config)
     apply_compatibility(kernel, vendor, ref)
     (kernel / "certs" / target.CN605_CERT).write_bytes(pem.encode("ascii"))
     (kernel / ".scmversion").write_bytes(b"")
@@ -147,16 +165,18 @@ def install_inputs(kernel, vendor, ref, *, pro=False):
 
 def build():
     profile = os.environ.get("ONEPLUS9R_PROFILE")
-    if os.environ.get("GITHUB_ACTIONS") != "true" or profile not in ("cn605", "cn605-pro"):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or profile not in ("cn605", "cn605-pro", "cn605-pro-sig-control"):
         raise SystemExit("This target builds only on the isolated CN605 Actions runner")
-    pro = profile == "cn605-pro"
-    if pro and os.environ.get("GITHUB_REF") != "refs/heads/codex/oneplus9r-cn605-pro":
+    sig_control = profile == "cn605-pro-sig-control"
+    pro = profile in ("cn605-pro", "cn605-pro-sig-control")
+    pro_branch = SIG_CONTROL_BRANCH if sig_control else "codex/oneplus9r-cn605-pro"
+    if pro and os.environ.get("GITHUB_REF") != "refs/heads/" + pro_branch:
         raise SystemExit("CN605 Pro requires the dedicated 9R Pro branch")
     kernel, vendor, ref, dist = (Path(os.environ[k]).resolve() for k in
                                  ("KERNEL_ROOT", "VENDOR_ROOT", "R2_ROOT", "DIST_ROOT"))
     for path, commit in ((kernel, KERNEL), (vendor, VENDOR), (ref, REFERENCE)):
         target.identity(path, commit)
-    features = install_inputs(kernel, vendor, ref, pro=pro)
+    features = install_inputs(kernel, vendor, ref, pro=pro, sig_control=sig_control)
     env = dict(os.environ, **features)
     env.pop("LLVM", None)
     env["PATH"] = "/usr/lib/llvm-14/bin:" + env["PATH"]
@@ -184,7 +204,7 @@ def build():
         subprocess.run(["make", "-C", str(kernel), "O=" + str(out), *ARGS, *args], check=True, env=env)
 
     make("olddefconfig")
-    runtime_check((out / ".config").read_text(), pro=pro)
+    runtime_check((out / ".config").read_text(), pro=pro, sig_control=sig_control)
     gsi = kernel / "drivers/platform/msm/gsi/gsi.c"
     obj = out / "drivers/platform/msm/gsi/gsi.o"
 
@@ -211,7 +231,7 @@ def build():
     release = (out / "include/config/kernel.release").read_text().strip()
     if release != target.RELEASE:
         raise ValueError(f"Unexpected kernelrelease {release}")
-    runtime_check((out / ".config").read_text(), pro=pro)
+    runtime_check((out / ".config").read_text(), pro=pro, sig_control=sig_control)
     target.audit_cn605_image(out, pro=pro)
     count = check_imports((out / "Module.symvers").read_text())
     dist.mkdir(parents=True, exist_ok=False)
@@ -220,7 +240,7 @@ def build():
         shutil.copyfile(out / src, dist / dst)
     record = dict(device="LE2100", firmware=target.ROM, kernel=KERNEL, vendor=VENDOR, reference=REFERENCE,
                   release=release, compiler=compiler, linker=linker, make_args=ARGS, stock_boot_sha256=FACTORY,
-                  stock_config_sha256=PINS[STOCK], verified_import_crcs=count, module_sig_force=True,
+                  stock_config_sha256=PINS[STOCK], verified_import_crcs=count, module_sig_force=not sig_control,
                   linked_factory_certificate_sha256=target.CN605_CERT_SHA256, gsi_text_sha256=digest(before),
                   protocol_messages=27, integration="clean control", device_tested=False, boot_packaged=False,
                   module_loading_tested=False)
@@ -231,6 +251,9 @@ def build():
                       pro_commit=target.PRO, legacy_commit=target.LEGACY, susfs_reference=target.REFERENCE,
                       susfs_patch_sha256=target.PATCH_SHA, preinit_call_verified=True,
                       control_run=49007348398)
+    if sig_control:
+        record.update(compared_with_pro_run=49011333171, pro04_config_sha256=PRO04_CONFIG_SHA256,
+                      only_changed_option="CONFIG_MODULE_SIG_FORCE", module_sig=True)
     (dist / "build.json").write_text(json.dumps(record, indent=2) + "\n")
     sums = "".join(f"{digest(p.read_bytes())}  {p.name}\n" for p in sorted(dist.iterdir()))
     (dist / "SHA256SUMS").write_text(sums)
