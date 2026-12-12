@@ -16,7 +16,11 @@ printf -v GIT_SSH_COMMAND 'ssh -F /dev/null -o BatchMode=yes -o IdentityAgent=no
     "$auth_dir/known_hosts" "$auth_dir/key"
 export GIT_SSH_COMMAND GIT_TERMINAL_PROMPT=0
 
-git clone --branch codex/build-35233 --single-branch git@github.com:vring99/BakaSU.git KernelSU
+source_branch=codex/build-35233
+case "$pin" in
+    047e00cc2eee679066e2151a135270cdf42c1096) source_branch=codex/maple-uid-priority-compat-20261212 ;;
+esac
+git clone --branch "$source_branch" --single-branch git@github.com:vring99/BakaSU.git KernelSU
 git -C KernelSU merge-base --is-ancestor "$pin" HEAD
 git -C KernelSU show "$pin:kernel/setup.sh" > "$auth_dir/setup.sh"
 bash "$auth_dir/setup.sh" "$pin"

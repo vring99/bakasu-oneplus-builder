@@ -2,7 +2,7 @@ name: Verify private BakaSU source
 
 on:
   push:
-    branches: [codex/pro-35305, codex/35315-full-20261129, codex/35335-gki-20261203, codex/35345-full-20261205, codex/35355-full-20261211]
+    branches: [codex/pro-35305, codex/35315-full-20261129, codex/35335-gki-20261203, codex/35345-full-20261205, codex/35355-full-20261211, codex/35355-full-20261212]
     paths:
       - scripts/checkout_bakasu.sh
       - scripts/prepare_sm8850_manifest.py
@@ -47,8 +47,10 @@ jobs:
               return call_int_hook(inode_getattr, 0, path);
           }
           EOF
-          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" e0013c7274449a86d09b3f31bffd220fe11e00ec
+          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" 047e00cc2eee679066e2151a135270cdf42c1096
           python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_proc_native.py" .
+          grep -A1 -F 'if (which == PRIO_USER)' KernelSU/kernel/feature/proc_app_query.c | grep -F 'return false;'
+          echo 'BakaSU PRIO_USER aggregate delegates to the native syscall chain'
           grep -Fx 'KSU_VERSION := 35355' KernelSU/kernel/Kbuild
           grep -Fx 'kernelsu-objs += feature/proc_app_access.o' KernelSU/kernel/Kbuild
           grep -Fx 'kernelsu-objs += feature/proc_app_query.o' KernelSU/kernel/Kbuild

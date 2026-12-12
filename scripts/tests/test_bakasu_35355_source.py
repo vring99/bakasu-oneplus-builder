@@ -13,7 +13,15 @@ ROOT = Path(__file__).resolve().parents[2]
 WF = ROOT / ".github/workflows"
 BUILDERS = ("build.yml", "build-make.yml") if (WF / "build.yml").exists() else (
     "Build Kernel OnePlus.yml", "build-kernel-original-make.yml")
-PIN = "e0013c7274449a86d09b3f31bffd220fe11e00ec"
+PIN = "047e00cc2eee679066e2151a135270cdf42c1096"
+
+
+class CheckoutBranchTests(unittest.TestCase):
+    def test_new_pin_uses_its_published_branch_without_changing_legacy_pins(self):
+        source = (ROOT / "scripts/checkout_bakasu.sh").read_text(encoding="utf-8")
+        self.assertIn("source_branch=codex/build-35233", source)
+        self.assertIn(PIN + ") source_branch=codex/maple-uid-priority-compat-20261212 ;;", source)
+        self.assertIn('git clone --branch "$source_branch" --single-branch', source)
 
 
 @unittest.skipUnless(os.environ.get("BAKASU_PRO_TEST_SOURCE"), "private source not supplied")
@@ -42,6 +50,15 @@ class ReleaseSourceTests(unittest.TestCase):
         certificate = self.source("docs/private-manager-cert.der")
         self.assertEqual(len(certificate), size)
         self.assertEqual(hashlib.sha256(certificate).hexdigest(), digest)
+
+    def test_selected_source_preserves_native_uid_priority_aggregates(self):
+        query = self.source("kernel/feature/proc_app_query.c").decode()
+        self.assertRegex(query, r"if \(which == PRIO_USER\)\s+return false;")
+        fixture = self.source("scripts/tests/fixtures/proc_app_query.c").decode()
+        for expression in ("PRIO_USER, 10000, 0) == 40",
+                           "PRIO_USER, 10000, 0) == -EPERM",
+                           "PRIO_USER, 9999, 0) == -ESRCH"):
+            self.assertIn(expression, fixture)
 
 
 if __name__ == "__main__":
