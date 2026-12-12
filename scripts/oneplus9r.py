@@ -208,8 +208,8 @@ def verify(kernel, legacy):
     print("ONEPLUS9R_NATIVE_SUSFS=PASS Pro=35345 SUSFS=v2.4.0")
 
 
-def integrate(kernel, reference, legacy):
-    identity(kernel, KERNEL)
+def integrate(kernel, reference, legacy, *, kernel_commit=KERNEL):
+    identity(kernel, kernel_commit)
     identity(reference, REFERENCE)
     module = helpers(legacy)
     vdso = kernel / "arch/arm64/kernel/vdso32/Makefile"
@@ -271,8 +271,10 @@ def native_environment(text):
     return {name: values[name] for name in ["OPLUS_NATIVE_FEATURE_SET", *names]}
 
 
-def check_config(text, *, baseline=False):
+def check_config(text, *, baseline=False, cn605_pro=False):
     values = config_values(text)
+    if baseline and cn605_pro:
+        raise ValueError("Conflicting 9R profiles")
     if baseline:
         required = {"CONFIG_" + name: "y" for name in (
             "MODULE_SIG", "MODULE_SIG_FORCE", "MODULE_SIG_SHA512", "SECURITY",
@@ -283,6 +285,9 @@ def check_config(text, *, baseline=False):
                 required[key] = "n"
     else:
         required = config_values((ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8"))
+        if cn605_pro:
+            required.update({"CONFIG_LOCALVERSION": '"-perf+"', "CONFIG_MODULE_SIG_FORCE": "y",
+                             "CONFIG_MODULE_SIG_SHA512": "y"})
     required.update({"CONFIG_" + name: "y" for name in
                      ("ARCH_KONA", "DRM_MSM", "TOUCHPANEL_OPLUS", "OPLUS_SM8250_CHARGER",
                       "QCOM_KGSL", "CNSS2", "SND_SOC", "MODULES", "MODVERSIONS")})
@@ -343,9 +348,14 @@ def check_cn605_cert_list(image, system_map, build_der, vendor_der):
         raise ValueError("Linked CN605 certificate list does not match both signers")
 
 
-def audit_baseline(out):
+def audit_cn605_image(out, *, pro=False):
     system_map = (out / "System.map").read_text(encoding="utf-8")
-    check_baseline_symbols(system_map)
+    if pro:
+        for symbol in ("start_kernel", "ksu_handle_sys_reboot", "ksu_setup_preinit_file", "susfs_init"):
+            if not re.search(r" [Tt] " + symbol + r"$", system_map, re.M):
+                raise ValueError("Missing 9R Pro symbol: " + symbol)
+    else:
+        check_baseline_symbols(system_map)
     image = (out / "arch/arm64/boot/Image").read_bytes()
     if image[56:60] != b"ARM\x64" or b"Linux version 4.19.157-perf+ " not in image:
         raise ValueError("Unexpected baseline ARM64 Image or release")
@@ -353,6 +363,10 @@ def audit_baseline(out):
     check_cn605_cert_list(image, system_map, (certs / "signing_key.x509").read_bytes(),
                           (certs / "x509_certificate_list").read_bytes())
     print(f"CN605 factory module certificate in linked Image: {CN605_CERT_SHA256}")
+
+
+def audit_baseline(out):
+    audit_cn605_image(out)
 
 
 def package(kernel, template, legacy, dist):

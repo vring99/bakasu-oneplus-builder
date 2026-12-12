@@ -1,0 +1,136 @@
+name: OnePlus 9R LE2100 CN605 Pro 35345 + SUSFS 2.4
+
+on:
+  push:
+    branches: [codex/oneplus9r-cn605-pro]
+    paths:
+      - .github/workflows/kernel-oneplus9r-cn605-pro.yml
+      - scripts/oneplus9r.py
+      - scripts/oneplus9r_cn605_pro.py
+      - config/oneplus9r-pro.config
+      - scripts/tests/test_oneplus9r_cn605_pro.py
+      - scripts/tests/test_oneplus9r_baseline.py
+      - config/oneplus9r-cn605.x509.pem
+      - config/oneplus9r-cn605-module-imports.tsv
+      - scripts/oneplus9r_r2.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oneplus9r-cn605-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pro:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      ONEPLUS9R_PROFILE: cn605-pro
+      LEGACY_ROOT: ${{ github.workspace }}/legacy-builder
+      SUSFS_ROOT: ${{ github.workspace }}/susfs-reference
+      KERNEL_ROOT: ${{ github.workspace }}/kernel/msm-4.19
+      VENDOR_ROOT: ${{ github.workspace }}/oplus-source
+      R2_ROOT: ${{ github.workspace }}/reference-r2
+      DIST_ROOT: ${{ github.workspace }}/dist-oneplus9r
+      KBUILD_BUILD_USER: vring
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - name: Check out 9R build scripts
+        uses: actions/checkout@v6
+        with:
+          path: builder
+          persist-credentials: false
+      - name: Check out r2 OnePlusOSS SM8250 kernel
+        run: |
+          set -euo pipefail
+          git init "$KERNEL_ROOT"
+          git -C "$KERNEL_ROOT" remote add origin https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250.git
+          git -C "$KERNEL_ROOT" fetch --no-tags --depth=1 origin b339700f85cb393563c802733bc39cca2617190c
+          git -C "$KERNEL_ROOT" checkout --detach FETCH_HEAD
+          test "$(git -C "$KERNEL_ROOT" rev-parse HEAD)" = b339700f85cb393563c802733bc39cca2617190c
+      - name: Check out matching r2 OnePlusOSS vendor source
+        run: |
+          set -euo pipefail
+          git init "$VENDOR_ROOT"
+          git -C "$VENDOR_ROOT" remote add origin https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250.git
+          git -C "$VENDOR_ROOT" fetch --no-tags --depth=1 origin aa8395c52848104591110306e9cb5cdb4ce55a7a
+          git -C "$VENDOR_ROOT" checkout --detach FETCH_HEAD
+          test "$(git -C "$VENDOR_ROOT" rev-parse HEAD)" = aa8395c52848104591110306e9cb5cdb4ce55a7a
+      - name: Check out the validated r2 profile and compatibility files
+        uses: actions/checkout@v6
+        with:
+          repository: daxiaamu/ReSukiSU-OnePlus-Legacy
+          ref: 6b5dab134488e8dd2ad3a3124ec190615ada1951
+          path: reference-r2
+          persist-credentials: false
+          sparse-checkout: |
+            devices
+            patches
+            configs/stock/oneplus-9r
+            compat/module-certificates/oneplus-9r
+            compat/sm8250/oneplus-9r
+            scripts
+      - name: Check out pinned 4.19 integration helpers
+        uses: actions/checkout@v6
+        with:
+          repository: vring99/bakasu-gki-builder
+          ref: 306bff362ba2fcca6baf070c77587edb186320d3
+          path: legacy-builder
+          persist-credentials: false
+      - name: Check out pinned SUSFS 2.4 patch
+        uses: actions/checkout@v6
+        with:
+          repository: JackA1ltman/NonGKI_Kernel_Build_2nd
+          ref: 64fdd124a5c28c2e0d0ff31ffaf870b2074811c4
+          path: susfs-reference
+          sparse-checkout: Patches/Patch
+          persist-credentials: false
+      - name: Install Ubuntu Clang 14 and GNU cross tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang-14 llvm-14 lld-14 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu build-essential bc bison flex libssl-dev libelf-dev libtinfo5 \
+            protobuf-c-compiler libprotobuf-c-dev dwarves device-tree-compiler python3 python3-yaml
+      - name: Test baseline isolation and configuration checks
+        env:
+          CN605_TEST_SOURCE: ${{ env.KERNEL_ROOT }}
+          CN605_TEST_REFERENCE: ${{ env.R2_ROOT }}
+        run: python3 -m unittest discover -s builder/scripts/tests -p test_oneplus9r_baseline.py -v
+      - name: Run CN605 Pro regression checks
+        env:
+          CN605_TEST_REFERENCE: ${{ env.R2_ROOT }}
+        run: python3 -m unittest discover -s builder/scripts/tests -p test_oneplus9r_cn605_pro.py -v
+      - name: Check out fixed native Pro 35345
+        env:
+          BAKASU_DEPLOY_KEY: ${{ secrets.BAKASU_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          test "$(git -C "$LEGACY_ROOT" rev-parse HEAD)" = 306bff362ba2fcca6baf070c77587edb186320d3
+          echo "5755ce776ffad9394b288c1108bcb609ecf5f0465213c3c33ccb820f1338a275  $LEGACY_ROOT/scripts/checkout_bakasu.sh" | sha256sum -c -
+          bash "$LEGACY_ROOT/scripts/checkout_bakasu.sh" ccca6f1e2a58cd1a92f520b1ffcad8de4b21ff21 codex/nabu-susfs-35345-20261207
+      - name: Test the pinned 4.19 compatibility helpers
+        run: python3 -m unittest discover -s "$KERNEL_ROOT/KernelSU/scripts/tests" -p test_susfs_policy_records.py -v
+      - name: Compile Pro 35345 and SUSFS with the verified CN605 settings
+        run: |
+          set -euo pipefail
+          python3 -u builder/scripts/oneplus9r_r2.py 2>&1 | tee "$RUNNER_TEMP/oneplus9r-cn605.log"
+      - name: Export raw Image and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnePlus9R-LE2100-CN605-4.19.157-Pro-35345-SUSFS-2.4-Image
+          path: dist-oneplus9r/
+          compression-level: 0
+          if-no-files-found: error
+      - name: Collect failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnePlus9R-CN605-Pro-35345-failure
+          path: |
+            ${{ runner.temp }}/oneplus9r-cn605.log
+            kernel/msm-4.19/out/.config
+          include-hidden-files: true
+          if-no-files-found: ignore

@@ -1,4 +1,4 @@
-"""OnePlus 9R CN605 control with the verified r2 build inputs, without SU integration."""
+"""Pinned OnePlus 9R CN605 build shared by the clean and Pro jobs."""
 import hashlib
 import json
 import os
@@ -68,8 +68,8 @@ def stock_config(ref):
                        f'CONFIG_SYSTEM_TRUSTED_KEYS="certs/{target.CN605_CERT}"\n')
 
 
-def runtime_check(text):
-    target.check_config(text, baseline=True)
+def runtime_check(text, *, pro=False):
+    target.check_config(text, baseline=not pro, cn605_pro=pro)
     target.check_cn605_runtime(text)
     values = target.config_values(text)
     for name in ("LD_IS_LLD", "RELR", "TOOLS_SUPPORT_RELR", "COMPAT_VDSO", "GENERIC_COMPAT_VDSO",
@@ -110,17 +110,35 @@ def apply_compatibility(kernel, vendor, ref):
             subprocess.run(["git", "apply", *options, "-"], cwd=directory, input=patch, check=True)
 
 
-def install_inputs(kernel, vendor, ref):
+def pro_config(base):
+    # Import only Pro options. The old signing policy and release suffix do not apply to CN605.
+    fragment = (target.ROOT / "config/oneplus9r-pro.config").read_text(encoding="utf-8")
+    selected = [line for line in fragment.splitlines()
+                if line.removeprefix("# ").startswith(("CONFIG_KSU", "CONFIG_KPM"))]
+    if any(k.startswith(("CONFIG_KSU", "CONFIG_KPM")) for k in target.config_values(base)):
+        raise ValueError("Expected an unmodified CN605 stock configuration")
+    config = base.rstrip("\n") + "\n" + "\n".join(selected) + "\n"
+    target.check_config(config, cn605_pro=True)
+    target.check_cn605_runtime(config)
+    return config
+
+
+def install_inputs(kernel, vendor, ref, *, pro=False):
     pem = verify_reference(ref)
-    for name in ("KernelSU", "drivers/kernelsu", "include/linux/susfs.h", "fs/susfs.c",
-                 "out", ".scmversion", "certs/" + target.CN605_CERT):
+    forbidden = ("include/linux/susfs.h", "fs/susfs.c", "out", ".scmversion", "certs/" + target.CN605_CERT)
+    for name in forbidden + (() if pro else ("KernelSU", "drivers/kernelsu")):
         if (kernel / name).exists() or (kernel / name).is_symlink():
             raise ValueError(f"Fresh kernel tree required: {name}")
+    config = stock_config(ref)
+    if pro:
+        from oneplus9r_cn605_pro import integrate
+        integrate(kernel, KERNEL)
+        config = pro_config(config)
     apply_compatibility(kernel, vendor, ref)
     (kernel / "certs" / target.CN605_CERT).write_bytes(pem.encode("ascii"))
     (kernel / ".scmversion").write_bytes(b"")
     (kernel / "out").mkdir()
-    (kernel / "out/.config").write_bytes(stock_config(ref).encode())
+    (kernel / "out/.config").write_bytes(config.encode())
     features = (kernel / "oplus_native_features.mk").read_bytes()
     if digest(features) != "f19bfd5c01aad71726f6f58e43e3fb39de1d010949b88bae0fd7939bfb41a277":
         raise ValueError("Unexpected vendor make environment")
@@ -128,13 +146,17 @@ def install_inputs(kernel, vendor, ref):
 
 
 def build():
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("ONEPLUS9R_PROFILE") != "cn605":
+    profile = os.environ.get("ONEPLUS9R_PROFILE")
+    if os.environ.get("GITHUB_ACTIONS") != "true" or profile not in ("cn605", "cn605-pro"):
         raise SystemExit("This target builds only on the isolated CN605 Actions runner")
+    pro = profile == "cn605-pro"
+    if pro and os.environ.get("GITHUB_REF") != "refs/heads/codex/oneplus9r-cn605-pro":
+        raise SystemExit("CN605 Pro requires the dedicated 9R Pro branch")
     kernel, vendor, ref, dist = (Path(os.environ[k]).resolve() for k in
                                  ("KERNEL_ROOT", "VENDOR_ROOT", "R2_ROOT", "DIST_ROOT"))
     for path, commit in ((kernel, KERNEL), (vendor, VENDOR), (ref, REFERENCE)):
         target.identity(path, commit)
-    features = install_inputs(kernel, vendor, ref)
+    features = install_inputs(kernel, vendor, ref, pro=pro)
     env = dict(os.environ, **features)
     env.pop("LLVM", None)
     env["PATH"] = "/usr/lib/llvm-14/bin:" + env["PATH"]
@@ -162,7 +184,7 @@ def build():
         subprocess.run(["make", "-C", str(kernel), "O=" + str(out), *ARGS, *args], check=True, env=env)
 
     make("olddefconfig")
-    runtime_check((out / ".config").read_text())
+    runtime_check((out / ".config").read_text(), pro=pro)
     gsi = kernel / "drivers/platform/msm/gsi/gsi.c"
     obj = out / "drivers/platform/msm/gsi/gsi.o"
 
@@ -181,12 +203,16 @@ def build():
     if not re.search(r" [Aa] __crc_gsi_write_channel_scratch$", nm, re.M):
         raise ValueError("Missing real GSI symbol version")
     make("-j" + str(os.cpu_count() or 2), "KBUILD_SYMTYPES=1", "net/oplus_modules/data_module/")
+    if pro:
+        make("-j" + str(os.cpu_count() or 2), "fs/exec.o", "fs/susfs.o", "drivers/kernelsu/")
+        from oneplus9r_cn605_pro import verify_objects
+        verify_objects(out, env)
     make("-j" + str(os.cpu_count() or 2), "Image")
     release = (out / "include/config/kernel.release").read_text().strip()
     if release != target.RELEASE:
         raise ValueError(f"Unexpected kernelrelease {release}")
-    runtime_check((out / ".config").read_text())
-    target.audit_baseline(out)
+    runtime_check((out / ".config").read_text(), pro=pro)
+    target.audit_cn605_image(out, pro=pro)
     count = check_imports((out / "Module.symvers").read_text())
     dist.mkdir(parents=True, exist_ok=False)
     for src, dst in (("arch/arm64/boot/Image", "Image"), (".config", "resolved.config"),
@@ -198,6 +224,13 @@ def build():
                   linked_factory_certificate_sha256=target.CN605_CERT_SHA256, gsi_text_sha256=digest(before),
                   protocol_messages=27, integration="clean control", device_tested=False, boot_packaged=False,
                   module_loading_tested=False)
+    if pro:
+        subprocess.run(["git", "-C", str(kernel / "KernelSU"), "diff", "--exit-code", "--quiet",
+                        "HEAD", "--", "kernel"], check=True)
+        record.update(integration="BakaSU Pro 4.3.0 / 35345 + SUSFS 2.4.0",
+                      pro_commit=target.PRO, legacy_commit=target.LEGACY, susfs_reference=target.REFERENCE,
+                      susfs_patch_sha256=target.PATCH_SHA, preinit_call_verified=True,
+                      control_run=49007348398)
     (dist / "build.json").write_text(json.dumps(record, indent=2) + "\n")
     sums = "".join(f"{digest(p.read_bytes())}  {p.name}\n" for p in sorted(dist.iterdir()))
     (dist / "SHA256SUMS").write_text(sums)
