@@ -24,6 +24,7 @@ KERNEL_PINS = {
     "35335": "f44cbae5c1ce6633cc4657fc5b971703c4ffef5e",
     "35345": "ffd374c019aefacf103452c2148ba6c51dc496c6",
     "35355": "047e00cc2eee679066e2151a135270cdf42c1096",
+    "35365": "4bd671b43fba2282cbc22c1cfc510b4e5c0720fd",
 }
 FULL_ENTRIES = {"Build Kernel OnePlus MTK.yml": 21, "Build Kernel OnePlus Snapdragon.yml": 51}
 BASH = os.environ.get("BAKASU_TEST_BASH", "bash")
@@ -54,12 +55,12 @@ class ProWorkflowTests(unittest.TestCase):
     def test_source_preflight_checks_latest_release(self):
         job = read("bakasu-source-check.yml")["jobs"]["verify-source"]
         run = next(s["run"] for s in job["steps"] if "scripts/checkout_bakasu.sh" in s.get("run", ""))
-        self.assertIn('scripts/checkout_bakasu.sh" ' + KERNEL_PINS["35355"], run)
-        self.assertIn("grep -Fx 'KSU_VERSION := 35355'", run)
+        self.assertIn('scripts/checkout_bakasu.sh" ' + KERNEL_PINS["35365"], run)
+        self.assertIn("grep -Fx 'KSU_VERSION := 35365'", run)
         self.assertIn("scripts/check_bakasu_proc_native.py", run)
         self.assertIn("grep -Fx '4.3.0'", run)
-        self.assertIn('extra["managerVersionCode"] = 35355', run)
-        self.assertIn('const MAINTENANCE_VERSION_CODE: u32 = 35355;', run)
+        self.assertIn('extra["managerVersionCode"] = 35365', run)
+        self.assertIn('const MAINTENANCE_VERSION_CODE: u32 = 35365;', run)
         self.assertIn("kernelsu-objs += feature/proc_app_access.o", run)
         self.assertIn("kernelsu-objs += feature/proc_app_query.o", run)
 
