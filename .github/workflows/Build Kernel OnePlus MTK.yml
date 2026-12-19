@@ -44,6 +44,7 @@ jobs:
   vring-bakasu-mtk:
     name: "${{ matrix.file }}"
     strategy:
+      max-parallel: 4
       fail-fast: false
       matrix:
         include:

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WF = ROOT / ".github/workflows"
 BUILDERS = ("build.yml", "build-make.yml") if (WF / "build.yml").exists() else (
     "Build Kernel OnePlus.yml", "build-kernel-original-make.yml")
-PIN = "4bd671b43fba2282cbc22c1cfc510b4e5c0720fd"
+PIN = "3d2a9ac4a49c48cdeba78d50083d23cbf3e74759"
 
 
 class CheckoutBranchTests(unittest.TestCase):
@@ -50,6 +50,18 @@ class ReleaseSourceTests(unittest.TestCase):
         certificate = self.source("docs/private-manager-cert.der")
         self.assertEqual(len(certificate), size)
         self.assertEqual(hashlib.sha256(certificate).hexdigest(), digest)
+        self.assertEqual(size, 980)
+        self.assertEqual(digest, 'cb2298a6fa55b2026548e0fcf409548df95ee676680fa9ac463ed6a23ca3205b')
+        legacy = self.source("docs/legacy-manager-cert.der")
+        self.assertEqual(len(legacy), 826)
+        self.assertEqual(hashlib.sha256(legacy).hexdigest(), '4467a1d3c7ca99f505643f8a60ef5d98ebb08cc6bf043c82be4f668ffc737e0b')
+
+    def test_both_get_info_paths_report_current_manager_identity(self):
+        self.assertIn(b'KSU_GET_INFO_FLAG_CURRENT_MANAGER_CERT, (1U << 29)',
+                      self.source('uapi/supercall.h'))
+        dispatch = self.source('kernel/supercall/dispatch.c')
+        self.assertEqual(dispatch.count(b'cmd.flags |= KSU_GET_INFO_FLAG_CURRENT_MANAGER_CERT;'), 2)
+
 
     def test_selected_source_preserves_native_uid_priority_aggregates(self):
         query = self.source("kernel/feature/proc_app_query.c").decode()

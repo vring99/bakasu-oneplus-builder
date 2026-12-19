@@ -2,7 +2,7 @@ name: Verify private BakaSU source
 
 on:
   push:
-    branches: [codex/pro-35305, codex/35315-full-20261129, codex/35335-gki-20261203, codex/35345-full-20261205, codex/35355-full-20261211, codex/35355-full-20261212, codex/35365-full-20261218]
+    branches: [codex/pro-35305, codex/35315-full-20261129, codex/35335-gki-20261203, codex/35345-full-20261205, codex/35355-full-20261211, codex/35355-full-20261212, codex/35365-full-20261218, codex/35365-v2-cert-b-test]
     paths:
       - scripts/checkout_bakasu.sh
       - scripts/prepare_sm8850_manifest.py
@@ -50,7 +50,7 @@ jobs:
               return call_int_hook(inode_getattr, 0, path);
           }
           EOF
-          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" 4bd671b43fba2282cbc22c1cfc510b4e5c0720fd
+          bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" 3d2a9ac4a49c48cdeba78d50083d23cbf3e74759
           python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_proc_native.py" .
           grep -A1 -F 'if (which == PRIO_USER)' KernelSU/kernel/feature/proc_app_query.c | grep -F 'return false;'
           echo 'BakaSU PRIO_USER aggregate delegates to the native syscall chain'
@@ -63,9 +63,16 @@ jobs:
           header = Path('KernelSU/kernel/manager/manager_sign.h').read_text()
           digest = re.search(r'#define EXPECTED_HASH_BAKASU\s+"([0-9a-f]{64})"', header)[1]
           certificate = Path('KernelSU/docs/private-manager-cert.der').read_bytes()
-          assert digest == '4467a1d3c7ca99f505643f8a60ef5d98ebb08cc6bf043c82be4f668ffc737e0b'
+          assert digest == 'cb2298a6fa55b2026548e0fcf409548df95ee676680fa9ac463ed6a23ca3205b'
           assert hashlib.sha256(certificate).hexdigest() == digest
-          assert len(certificate) == 0x033a
+          assert len(certificate) == 0x03d4
+          legacy = Path('KernelSU/docs/legacy-manager-cert.der').read_bytes()
+          assert len(legacy) == 826
+          assert hashlib.sha256(legacy).hexdigest() == '4467a1d3c7ca99f505643f8a60ef5d98ebb08cc6bf043c82be4f668ffc737e0b'
+          uapi = Path('KernelSU/uapi/supercall.h').read_text()
+          assert 'KSU_GET_INFO_FLAG_CURRENT_MANAGER_CERT, (1U << 29)' in uapi
+          dispatch = Path('KernelSU/kernel/supercall/dispatch.c').read_text()
+          assert dispatch.count('cmd.flags |= KSU_GET_INFO_FLAG_CURRENT_MANAGER_CERT;') == 2
           print('Release manager certificate verified:', digest)
           PY
           grep -Fx '4.3.0' KernelSU/kernel/VERSION
@@ -76,7 +83,7 @@ jobs:
             cd KernelSU
             export CC="$(command -v clang)"
             test -x "$CC"
-            python3 -m unittest -v scripts.tests.test_lsm_scoped scripts.tests.test_proc_app_access scripts.tests.test_proc_native_integration
+            python3 -m unittest -v scripts.tests.test_lsm_scoped scripts.tests.test_proc_app_access scripts.tests.test_proc_native_integration scripts.tests.test_manager_certificate_rotation scripts.tests.test_signing_rotation_packaging
           )
           if compgen -G "$RUNNER_TEMP/bakasu-ssh.*"; then
             echo "::error::Temporary SSH data was not cleaned up"
