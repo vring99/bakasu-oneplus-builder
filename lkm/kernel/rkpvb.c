@@ -644,6 +644,10 @@ static DEFINE_RATELIMIT_STATE(hit_rs, 5 * HZ, 60);
 struct rkpvb_sig_slot {
 	u64 hash;
 	unsigned int len;
+	pid_t tgid;
+	unsigned long mm;
+	unsigned long tbs;              // detached original CRYPTO_BUFFER data
+	unsigned int tbs_len;
 };
 static struct rkpvb_sig_slot rkpvb_sig_slots[RKPVB_SIG_SLOTS];
 static unsigned int rkpvb_sig_next;
@@ -689,7 +693,8 @@ static int rkpvb_signature_fp(unsigned long asn1, u64 *fp, unsigned int *lenp)
 // Remember a signature whose certificate received a green display DER.  The
 // verification hook only restores orange TBS bytes for these exact signatures;
 // an originally green hardware certificate is never touched.
-static void rkpvb_record_signature(unsigned long sig_asn1)
+static void rkpvb_record_signature(unsigned long sig_asn1,
+				   unsigned long tbs, unsigned int tbs_len)
 {
 	u64 fp;
 	unsigned long flags;
@@ -700,28 +705,40 @@ static void rkpvb_record_signature(unsigned long sig_asn1)
 		return;
 	spin_lock_irqsave(&rkpvb_sig_lock, flags);
 	for (i = 0; i < RKPVB_SIG_SLOTS; i++) {
-		if (rkpvb_sig_slots[i].len == len && rkpvb_sig_slots[i].hash == fp) {
+		if (rkpvb_sig_slots[i].len == len && rkpvb_sig_slots[i].hash == fp &&
+		    rkpvb_sig_slots[i].tgid == current->tgid) {
 			spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
 			return;
 		}
 	}
 	rkpvb_sig_slots[rkpvb_sig_next].hash = fp;
 	rkpvb_sig_slots[rkpvb_sig_next].len = len;
+	rkpvb_sig_slots[rkpvb_sig_next].tgid = current->tgid;
+	rkpvb_sig_slots[rkpvb_sig_next].mm = (unsigned long)current->mm;
+	rkpvb_sig_slots[rkpvb_sig_next].tbs = tbs;
+	rkpvb_sig_slots[rkpvb_sig_next].tbs_len = tbs_len;
 	rkpvb_sig_next = (rkpvb_sig_next + 1) % RKPVB_SIG_SLOTS;
 	spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
 }
 
 // Check whether this signature (and therefore this edited certificate) was
-// recorded by the getEncoded display path.
-static bool rkpvb_signature_recorded(u64 fp, unsigned int len)
+// recorded by the getEncoded display path and return its detached original TBS.
+static bool rkpvb_signature_recorded(u64 fp, unsigned int len,
+				     unsigned long *tbs, unsigned int *tbs_len)
 {
 	unsigned long flags;
 	int i;
 	bool found = false;
 
+	*tbs = 0;
+	*tbs_len = 0;
 	spin_lock_irqsave(&rkpvb_sig_lock, flags);
 	for (i = 0; i < RKPVB_SIG_SLOTS; i++) {
-		if (rkpvb_sig_slots[i].len == len && rkpvb_sig_slots[i].hash == fp) {
+		if (rkpvb_sig_slots[i].len == len && rkpvb_sig_slots[i].hash == fp &&
+		    rkpvb_sig_slots[i].tgid == current->tgid &&
+		    rkpvb_sig_slots[i].mm == (unsigned long)current->mm) {
+			*tbs = rkpvb_sig_slots[i].tbs;
+			*tbs_len = rkpvb_sig_slots[i].tbs_len;
 			found = true;
 			break;
 		}
@@ -744,7 +761,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	unsigned char oid[sizeof(rkpvb_der_rkp_oid)];
 	int count = 0, i, oid_len = 0, newlen;
 	bool did;
-	unsigned long cached_tbs, zero = 0;
+	unsigned long cached_tbs, tbs_data = 0, tbs_len = 0, zero = 0;
 
 	if (!x509 || !rkpvb_current_eligible())
 		return;
@@ -791,11 +808,16 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		// handler cannot call user-space CRYPTO_BUFFER_free().
 		if (!peek_user(&cached_tbs, x509 + 0xf0, sizeof(cached_tbs)) &&
 		    cached_tbs) {
+			if (!peek_user(&tbs_data, cached_tbs + 8, sizeof(tbs_data)) &&
+			    !peek_user(&tbs_len, cached_tbs + 0x10, sizeof(tbs_len)) &&
+			    (tbs_len > 0 && tbs_len <= RKPVB_DER_TBS_MAX))
+				dlog("saved original TBS %lu bytes for verify\n",
+				     tbs_len);
 			if (poke_user(x509 + 0xf0, &zero, sizeof(zero)))
 				return;
 			dlog("dropped cached TBS pointer at X509+0xf0\n");
 		}
-		rkpvb_record_signature(x509 + 0xd8);
+		rkpvb_record_signature(x509 + 0xd8, tbs_data, (unsigned int)tbs_len);
 		atomic_inc(&patched_count);
 		atomic_inc(&rkpvb_der_displayed);
 		dlog("getEncoded display RKP green pid=%d len=%d->%d\n",
@@ -806,13 +828,18 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 
 // x509_verify_signature entry: x1 is the signature ASN1_STRING, x2/x3 the TBS
 // span and x4 the issuer key.  For a signature recorded by the display path,
-// rebuild the signed orange TBS in the same CBB allocation (its allocator
-// capacity is stored eight bytes before the data pointer), then hand that
-// longer span to BoringSSL.  The digest is still verified against the original
-// issuer signature; no verification return value is forged.
+// use the detached original CRYPTO_BUFFER (the exact signed orange TBS) instead
+// of the shorter green TBS BoringSSL just rebuilt.  The buffer was intentionally
+// leaked from its X509 cache so it stays valid for this verification; both the
+// certificate and its verifier live in the same mm/tgid.  The digest is still
+// checked against the original issuer signature; no return value is forged.
+// The CBB rewrite below remains only as a fallback for a record without the
+// detached buffer.
 static void rkpvb_verify_hit(struct pt_regs *regs)
 {
 	unsigned long sig = regs->regs[1], tbs = regs->regs[2], cap, ulen;
+	unsigned long rec_tbs = 0;
+	unsigned int rec_len = 0;
 	u64 fp;
 	unsigned int slen;
 	unsigned long flags;
@@ -825,8 +852,21 @@ static void rkpvb_verify_hit(struct pt_regs *regs)
 		return;
 	len = (int)ulen;
 	if (rkpvb_signature_fp(sig, &fp, &slen) ||
-	    !rkpvb_signature_recorded(fp, slen))
+	    !rkpvb_signature_recorded(fp, slen, &rec_tbs, &rec_len))
 		return;
+	if (rec_tbs && rec_len > 32 && rec_len <= RKPVB_DER_TBS_MAX) {
+		// Validate the leaked pointer is still readable before handing it
+		// to userspace; the first byte must still be a DER SEQUENCE.
+		if (!peek_user(rkpvb_der_in, rec_tbs, rec_len) &&
+		    rkpvb_der_in[0] == 0x30) {
+			regs->regs[2] = rec_tbs;
+			regs->regs[3] = rec_len;
+			atomic_inc(&rkpvb_der_verified);
+			dlog("verify swapped to signed TBS pid=%d %lu->%u\n",
+			     current->tgid, ulen, rec_len);
+			return;
+		}
+	}
 	if (peek_user(&cap, tbs - 8, sizeof(cap)))
 		return;
 	if (cap < (unsigned long)len + 1 || cap > 65536) {
