@@ -762,6 +762,8 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	int count = 0, i, oid_len = 0, newlen;
 	bool did;
 	unsigned long cached_tbs, tbs_data = 0, tbs_len = 0, zero = 0;
+	unsigned long flags;
+	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen;
 
 	if (!x509 || !rkpvb_current_eligible())
 		return;
@@ -799,20 +801,41 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 			return;
 		if (poke_user(os, &newlen, sizeof(newlen)))
 			return;
-		// BoringSSL keeps the original signed TBS in a CRYPTO_BUFFER at
-		// X509+0xf0.  x509_marshal_tbs_cert() (used by getEncoded and by
-		// X509_verify) copies that buffer verbatim when it is present, which
-		// would ignore the field edit above.  Detach the cache so the next
-		// marshal rebuilds TBS from the now-green fields and recalculates all
-		// DER lengths.  The old buffer is intentionally not freed here: the
-		// handler cannot call user-space CRYPTO_BUFFER_free().
+		// BoringSSL keeps the original signed certificate DER in a
+		// CRYPTO_BUFFER at X509+0xf0.  x509_marshal_tbs_cert() (used by
+		// getEncoded and by X509_verify) extracts its first TBS element from
+		// that buffer when it is present, which would ignore the field edit
+		// above.  Detach the cache so the next marshal rebuilds TBS from the
+		// now-green fields and recalculates all DER lengths.  The old buffer
+		// is intentionally not freed here: the handler cannot call user-space
+		// CRYPTO_BUFFER_free().
 		if (!peek_user(&cached_tbs, x509 + 0xf0, sizeof(cached_tbs)) &&
 		    cached_tbs) {
 			if (!peek_user(&tbs_data, cached_tbs + 8, sizeof(tbs_data)) &&
 			    !peek_user(&tbs_len, cached_tbs + 0x10, sizeof(tbs_len)) &&
-			    (tbs_len > 0 && tbs_len <= RKPVB_DER_TBS_MAX))
-				dlog("saved original TBS %lu bytes for verify\n",
-				     tbs_len);
+			    (tbs_len > 0 && tbs_len <= RKPVB_DER_TBS_MAX)) {
+				// The CRYPTO_BUFFER is the whole certificate DER; keep
+				// the pointer and length of its first child (the signed
+				// TBSCertificate), not the whole certificate.
+				spin_lock_irqsave(&rkpvb_der_lock, flags);
+				if (!peek_user(rkpvb_der_in, tbs_data, tbs_len) &&
+				    !rkpvb_der_parse(rkpvb_der_in, (int)tbs_len,
+						     &c_tag, &c_coff, &c_clen) &&
+				    c_tag == 0x30 && c_clen > 0 &&
+				    c_coff + c_clen == (int)tbs_len &&
+				    !rkpvb_der_parse(rkpvb_der_in + c_coff, c_clen,
+						     &t_tag, &t_coff, &t_clen) &&
+				    t_tag == 0x30 && t_coff + t_clen <= c_clen) {
+					tbs_data += c_coff;
+					tbs_len = (unsigned long)t_coff + t_clen;
+					dlog("saved original TBS %lu bytes for verify\n",
+					     tbs_len);
+				} else {
+					tbs_data = 0;
+					tbs_len = 0;
+				}
+				spin_unlock_irqrestore(&rkpvb_der_lock, flags);
+			}
 			if (poke_user(x509 + 0xf0, &zero, sizeof(zero)))
 				return;
 			dlog("dropped cached TBS pointer at X509+0xf0\n");
