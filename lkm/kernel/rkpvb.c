@@ -1332,8 +1332,9 @@ static int kp_wake_new(struct kprobe *p, struct pt_regs *regs)
 	if (!t || READ_ONCE(shutting_down))
 		return 0;
 	if (READ_ONCE(all_apps)) {
-		// A forked app child can retain an app UID without commit_creds.
-		if (is_target(task_uid(t)))
+		// Arm new threads of an app process only; do not arm forked child processes
+		// (e.g. disposable anti-debug probes) which inherit the app UID without commit_creds.
+		if (t->tgid != t->pid && is_target(task_uid(t)))
 			queue_arm(t);
 	} else if (t->tgid != t->pid && tgid_state(t->tgid, proc_born(t))) {
 		queue_arm(t);
@@ -1387,7 +1388,7 @@ static void tp_on_fork(void *data, struct task_struct *parent, struct task_struc
 	if (READ_ONCE(shutting_down))
 		return;
 	if (READ_ONCE(all_apps)) {
-		if (is_target(task_uid(child)))
+		if (child->tgid != child->pid && is_target(task_uid(child)))
 			queue_arm(child);
 	} else if (child->tgid != child->pid &&
 		   tgid_state(child->tgid, proc_born(child))) {
