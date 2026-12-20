@@ -222,6 +222,10 @@ static bool all_apps;
 module_param(all_apps, bool, 0444);
 MODULE_PARM_DESC(all_apps, "cover all app, SDK sandbox and isolated UIDs across Android users");
 
+static bool hide_rkp;
+module_param(hide_rkp, bool, 0600);
+MODULE_PARM_DESC(hide_rkp, "strip RKP provisioning extension (1.3.6.1.4.1.11129.2.1.30) from getEncoded display DER while keeping signed TBS for verify");
+
 static int debug;               // 1 = chatty dmesg
 module_param(debug, int, 0644);
 MODULE_PARM_DESC(debug, "verbose logging");
@@ -764,7 +768,10 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	bool did;
 	unsigned long cached_tbs, tbs_data = 0, tbs_len = 0, zero = 0;
 	unsigned long flags;
-	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen;
+	unsigned long moved_ext;
+	unsigned long new_count;
+	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen, j;
+	bool strip_ext = READ_ONCE(hide_rkp);
 
 	if (!x509 || !rkpvb_current_eligible())
 		return;
@@ -787,27 +794,43 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		if (peek_user(oid, oid_data, sizeof(oid)) ||
 		    memcmp(oid, rkpvb_der_rkp_oid, sizeof(oid)))
 			continue;
-		if (peek_user(&os, ext + 0x10, sizeof(os)) || !os)
-			continue;
-		if (peek_user(&st, os, sizeof(st)) || st.length <= 0 ||
-		    st.length > PATCH_MAX || !st.data)
-			continue;
-		if (peek_user(kbuf, st.data, st.length))
-			continue;
-		did = false;
-		newlen = patch_vb_orange_green(kbuf, st.length, &did);
-		if (!did)
-			continue;
-		if (poke_user(st.data, kbuf, newlen))
-			return;
-		if (poke_user(os, &newlen, sizeof(newlen)))
-			return;
+		if (strip_ext) {
+			for (j = i; j + 1 < count; j++) {
+				if (peek_user(&moved_ext, items + (unsigned long)(j + 1) * 8,
+					      sizeof(moved_ext)))
+					return;
+				if (poke_user(items + (unsigned long)j * 8, &moved_ext,
+					      sizeof(moved_ext)))
+					return;
+			}
+			if (poke_user(items + (unsigned long)(count - 1) * 8, &zero, sizeof(zero)))
+				return;
+			new_count = (unsigned long)(count - 1);
+			if (poke_user(exts, &new_count, sizeof(new_count)))
+				return;
+		} else {
+			if (peek_user(&os, ext + 0x10, sizeof(os)) || !os)
+				continue;
+			if (peek_user(&st, os, sizeof(st)) || st.length <= 0 ||
+			    st.length > PATCH_MAX || !st.data)
+				continue;
+			if (peek_user(kbuf, st.data, st.length))
+				continue;
+			did = false;
+			newlen = patch_vb_orange_green(kbuf, st.length, &did);
+			if (!did)
+				continue;
+			if (poke_user(st.data, kbuf, newlen))
+				return;
+			if (poke_user(os, &newlen, sizeof(newlen)))
+				return;
+		}
 		// BoringSSL keeps the original signed certificate DER in a
 		// CRYPTO_BUFFER at X509+0xf0.  x509_marshal_tbs_cert() (used by
 		// getEncoded and by X509_verify) extracts its first TBS element from
 		// that buffer when it is present, which would ignore the field edit
 		// above.  Detach the cache so the next marshal rebuilds TBS from the
-		// now-green fields and recalculates all DER lengths.  The old buffer
+		// edited fields and recalculates all DER lengths.  The old buffer
 		// is intentionally not freed here: the handler cannot call user-space
 		// CRYPTO_BUFFER_free().
 		if (!peek_user(&cached_tbs, x509 + 0xf0, sizeof(cached_tbs)) &&
@@ -844,8 +867,12 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		rkpvb_record_signature(x509 + 0xd8, tbs_data, (unsigned int)tbs_len);
 		atomic_inc(&patched_count);
 		atomic_inc(&rkpvb_der_displayed);
-		dlog("getEncoded display RKP green pid=%d len=%d->%d\n",
-		     current->tgid, st.length, newlen);
+		if (strip_ext)
+			dlog("getEncoded stripped RKP extension pid=%d exts=%d->%d\n",
+			     current->tgid, count, count - 1);
+		else
+			dlog("getEncoded display RKP green pid=%d len=%d->%d\n",
+			     current->tgid, st.length, newlen);
 		return;
 	}
 }
