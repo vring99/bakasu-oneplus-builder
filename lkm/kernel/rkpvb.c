@@ -744,6 +744,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	unsigned char oid[sizeof(rkpvb_der_rkp_oid)];
 	int count = 0, i, oid_len = 0, newlen;
 	bool did;
+	unsigned long cached_tbs, zero = 0;
 
 	if (!x509 || !rkpvb_current_eligible())
 		return;
@@ -781,6 +782,19 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 			return;
 		if (poke_user(os, &newlen, sizeof(newlen)))
 			return;
+		// BoringSSL keeps the original signed TBS in a CRYPTO_BUFFER at
+		// X509+0xf0.  x509_marshal_tbs_cert() (used by getEncoded and by
+		// X509_verify) copies that buffer verbatim when it is present, which
+		// would ignore the field edit above.  Detach the cache so the next
+		// marshal rebuilds TBS from the now-green fields and recalculates all
+		// DER lengths.  The old buffer is intentionally not freed here: the
+		// handler cannot call user-space CRYPTO_BUFFER_free().
+		if (!peek_user(&cached_tbs, x509 + 0xf0, sizeof(cached_tbs)) &&
+		    cached_tbs) {
+			if (poke_user(x509 + 0xf0, &zero, sizeof(zero)))
+				return;
+			dlog("dropped cached TBS pointer at X509+0xf0\n");
+		}
 		rkpvb_record_signature(x509 + 0xd8);
 		atomic_inc(&patched_count);
 		atomic_inc(&rkpvb_der_displayed);
