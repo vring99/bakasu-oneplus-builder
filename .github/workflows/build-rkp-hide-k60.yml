@@ -1,37 +1,50 @@
-name: Build RKP hide K60 experiment
+name: Build RKPVB Android 16 6.12 all apps
 
 on:
   push:
     branches:
       - codex-rkp-hide-k60-20261220
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  android12-5_10:
+  android16_6_12:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check exact RKP OID matcher
-        run: sh tests/rkpvb_oid.test.sh
-
-      - name: Build K60 KMI object
+      - name: Verify all-app UID policy
         run: |
-          set -eu
-          IMG='ghcr.io/ylarod/ddk-min@sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e'
-          docker pull "$IMG"
-          docker run --rm --privileged -v "$PWD/lkm/kernel:/src" -w /src "$IMG" \
-            sh -lc 'CONFIG_KSU=m CC=clang make -j2 && llvm-strip -d rkpvb.ko'
-          test -s lkm/kernel/rkpvb.ko
-          sha256sum lkm/kernel/rkpvb.ko
-          file lkm/kernel/rkpvb.ko
+          set -eux
+          cc -std=c11 -Wall -Wextra -Werror tests/rkpvb_all_apps.c -o /tmp/rkpvb_all_apps
+          /tmp/rkpvb_all_apps
 
-      - name: Upload K60 experiment object
+      - name: Build Android 16 Linux 6.12 object
+        run: |
+          set -eux
+          IMG='ghcr.io/ylarod/ddk-min:android16-6.12-20260828'
+          docker pull "$IMG"
+          IMAGE_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMG")"
+          docker run --rm --privileged -v "$PWD/lkm/kernel:/src" -w /src "$IMG" \
+            sh -lc 'make clean >/dev/null 2>&1 || true; CONFIG_KSU=m CC=clang make -j"$(nproc)"; llvm-strip -d rkpvb.ko; llvm-readelf -h rkpvb.ko; llvm-readelf -p .modinfo rkpvb.ko'
+          test -s lkm/kernel/rkpvb.ko
+          file lkm/kernel/rkpvb.ko
+          grep -aF 'parm=all_apps:' lkm/kernel/rkpvb.ko
+          {
+            printf 'image=%s\n' "$IMAGE_DIGEST"
+            sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h
+            sha256sum lkm/kernel/rkpvb.ko
+            file lkm/kernel/rkpvb.ko
+          } | tee build-metadata.txt
+
+      - name: Upload Android 16 Linux 6.12 object
         uses: actions/upload-artifact@v4
         with:
-          name: rkpvb-hide-k60-android12-5.10
-          path: lkm/kernel/rkpvb.ko
+          name: rkpvb-all-apps-android16-6.12
+          path: |
+            lkm/kernel/rkpvb.ko
+            build-metadata.txt
           if-no-files-found: error

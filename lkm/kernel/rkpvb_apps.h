@@ -20,7 +20,20 @@
 #define RKPVB_PKG_MAX 128               // package name, NUL included
 #define RKPVB_AID_APP_START 10000       // android app uids: appid = uid % 100000
 #define RKPVB_AID_APP_END 19999
+#define RKPVB_AID_SDK_SANDBOX_START 20000
+#define RKPVB_AID_SDK_SANDBOX_END 29999
+#define RKPVB_AID_ISOLATED_START 90000
+#define RKPVB_AID_ISOLATED_END 99999
 #define RKPVB_AID_USER_OFFSET 100000
+
+// Cover regular apps and their SDK/isolated child processes in every Android user.
+static inline int rkpvb_all_app_uid(unsigned int uid)
+{
+	unsigned int appid = uid % RKPVB_AID_USER_OFFSET;
+	return (appid >= RKPVB_AID_APP_START && appid <= RKPVB_AID_APP_END) ||
+	       (appid >= RKPVB_AID_SDK_SANDBOX_START && appid <= RKPVB_AID_SDK_SANDBOX_END) ||
+	       (appid >= RKPVB_AID_ISOLATED_START && appid <= RKPVB_AID_ISOLATED_END);
+}
 
 struct vb_app {
 	int appid;

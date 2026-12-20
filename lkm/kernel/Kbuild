@@ -1,4 +1,4 @@
-# One object: the Duck-only RKP vb_state patch.
+# One object: the selected-app or all-app RKP vb_state patch.
 obj-m += rkpvb.o
 
 # Keep the symbol table small and the build warning-clean. CONFIG_KSU is passed

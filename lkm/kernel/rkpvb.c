@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 //
-// rkpvb - target-app RKP provisioning-extension hide (loadable kernel module)
+// rkpvb - per-app RKP boot-state patch (loadable kernel module)
 // ===========================================================================
 //
 // WHAT THIS DOES, IN ONE SENTENCE
-//   Inside Duck Detector (always) and the apps the user picked, make the parsed
-//   X.509 lookup for RKP provisioning-info OID 1.3.6.1.4.1.11129.2.1.30 return
-//   "not found", without changing the certificate, its DER or its signature.
+//   Inside every app process when all_apps=1, or Duck and selected apps in
+//   legacy mode, right before the app reads the RKP provisioning-info
+//   extension's vb_state (CBOR map key 8) out of an attestation certificate,
+//   rewrite that value so the app sees "green" instead of the device's real
+//   orange/yellow/red boot state - without touching the certificate's signed
+//   bytes, so the chain still verifies.
 //
 // WHY A KERNEL MODULE, AND WHY A HARDWARE BREAKPOINT
 //   Duck Detector actively hunts for the usual userspace hooks: it CRC-checks
@@ -18,19 +21,24 @@
 //
 //   A CPU hardware breakpoint (an arm64 debug register, BRP) changes NO bytes
 //   anywhere: not in .text, not in the GOT, not as a COW page. It is set only
-//   on the target apps' own threads, as a per-task perf breakpoint, so no other
-//   process on the phone is affected and the global boot state is never
-//   altered - nothing but the apps the user chose is lied to. It is
+//   on app-owned threads in all_apps mode or selected threads in legacy mode,
+//   as a per-task perf breakpoint; the global boot state is never altered. It is
 //   not a ptrace breakpoint either, so the NT_ARM_HW_BREAK regset Duck reads
 //   from a traced child of its own stays empty.
 //
 // WHERE THE BREAKPOINT SITS
-//   Conscrypt asks BoringSSL for an extension index with
-//   X509_get_ext_by_OBJ(x509, object, lastpos). We breakpoint its first
-//   instruction. x1 is the ASN1_OBJECT* for the requested OID. For the exact
-//   ten DER content octets of the RKP provisioning-info OID, the handler sets
-//   the int return value to -1 and resumes at x30; every other OID executes the
-//   original function. No X509/extension buffer is written.
+//   Conscrypt reads an X.509 extension value with
+//       NativeCrypto_X509_get_ext_oid -> ASN1ToByteArray<ASN1_OCTET_STRING>(
+//           ..., X509_EXTENSION_get_data(ext), i2d_ASN1_OCTET_STRING)
+//   i2d_ASN1_OCTET_STRING(obj, out) serialises the extension's OCTET STRING.
+//   x0 on entry is the ASN1_STRING* whose ->data/->length is the extension
+//   value - for OID 1.3.6.1.4.1.11129.2.1.30 that payload is the CBOR map that
+//   carries vb_state at key 8. We breakpoint the FIRST instruction of
+//   i2d_ASN1_OCTET_STRING (its VA, identical in every zygote child, is computed
+//   by the userspace helper and passed as bp_addr) and edit that parsed buffer
+//   in place before conscrypt copies it up to Java. getEncoded() and every
+//   signature check use BoringSSL's saved original DER, so rewriting this parsed
+//   copy leaves all signatures valid.
 //
 // STEPPING PAST THE BREAKPOINT (arm64) - read this before touching the handler
 //   A breakpoint exception is taken BEFORE the instruction runs. arm64 has no
@@ -39,7 +47,7 @@
 //   a hit when the perf event uses perf's DEFAULT overflow handler; with a
 //   custom handler (ours, or ptrace's) it assumes the owner moves the thread on.
 //   The first build of this module did not, so a hooked Duck thread re-hit
-//   the intercepted function forever at 100% CPU: Duck's TEE scan froze on its
+//   i2d_ASN1_OCTET_STRING forever at 100% CPU: Duck's TEE scan froze on its
 //   very first getExtensionValue() and Android reported or killed the app.
 //
 //   rkpvb_step_over() therefore does, on EVERY hit, exactly what
@@ -53,16 +61,30 @@
 //   context switch or migration in between: hw_breakpoint_thread_switch() and
 //   the install path both honour it. Unchanged from 5.10 to 6.18.
 //
-// THE RETURN OVERRIDE
-//   BoringSSL reports a missing extension with index -1. Returning that value
-//   at the lookup boundary makes Certificate.getExtensionValue(OID) produce
-//   null for the selected process. The original DER still contains the OID,
-//   so a caller that separately scans getEncoded() can observe the difference.
+// THE EDIT (size-safe)
+//   The CBOR value is a definite-length text string: 0x60|len then the bytes.
+//   A definite map header counts PAIRS, not bytes, so shrinking one value does
+//   not disturb the map header.
+//     * value length >= 5 (e.g. "orange"/"yellow"): rewrite it as the 6-byte
+//       item 0x65 "green", shift the trailing CBOR bytes left by the
+//       difference, and shrink the ASN1_STRING->length so conscrypt copies up
+//       the shorter buffer.
+//     * value length < 5 (e.g. "red"): "green" would not fit, so instead flip
+//       the map KEY from 8 to 9 (its last byte, 0x08 -> 0x09). Duck then
+//       finds no vb_state at key 8 and - per its own logic, a missing/unverified
+//       state produces no row - raises no warning.
+//   The walker understands every definite-length CBOR item (1/2/4/8-byte
+//   arguments, tags, simple values, floats) so an undocumented nested key 5
+//   before key 8 is skipped correctly; it bails out, changing nothing, on
+//   anything it cannot measure (indefinite lengths, nesting deeper than
+//   CBOR_MAX_DEPTH).
 //
 // WHO GETS THE PATCH
-//   Duck Detector always: its package is the compile-time constant TARGET_PKG
-//   and the loader fills duck_uid from it. Duck cannot be switched off.
-//   Besides Duck, the apps the user picked in the WebUI, passed in the root-only
+//   all_apps=1 covers every Android application UID, SDK sandbox UID and
+//   isolated/app-zygote UID in every user profile, independent of a package
+//   list. The loader uses this mode. It needs no process-state table: every
+//   hit rechecks the current UID. Legacy all_apps=0 retains Duck Detector
+//   and the apps the user picked in the WebUI, passed in the root-only
 //   "apps" parameter as uid:package pairs (rkpvb_apps.h). Writing that file
 //   while loaded swaps the list live: new apps are armed at once, removed ones
 //   disarmed, no reload.
@@ -89,17 +111,18 @@
 //
 // LIFECYCLE / HOT (UN)LOAD
 //   commit_creds (kprobe)      - a zygote child just took an app uid; if it is
-//                                a target's, start tracking the process and
+//                                a target's, optionally track the process and
 //                                queue a task_work that arms this thread
 //                                before it runs any more user code.
-//   wake_up_new_task (kprobe)  - a new thread of a tracked process; queue a
-//                                task_work on it so it self-arms before it
+//   wake_up_new_task (kprobe)  - a new thread of a target process, or a forked
+//                                app process in all_apps mode; queue a task_work
+//                                so it self-arms before it
 //                                runs. (Breakpoints are deliberately NOT
 //                                perf-inherited: a fork child Duck traces must
 //                                keep all of its debug slots free.)
-//   module init                - hot load while targets already run: every
-//                                live process with a target's appid is tracked
-//                                and each of its threads armed.
+//   module init                - hot load while targets already run: snapshot
+//                                every eligible thread without a fixed cap;
+//                                selected-mode processes are also tracked.
 //   apps written               - the same scan for the new list, after
 //                                disarming threads of apps no longer on it.
 //   arm time                   - dead armed entries are reaped here (process
@@ -142,6 +165,7 @@
 #include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/list.h>
+#include <linux/hashtable.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/task_work.h>
@@ -153,6 +177,8 @@
 #include <linux/ratelimit.h>
 #include <linux/pid.h>
 #include <linux/string.h>
+#include <linux/vmalloc.h>
+#include <linux/jiffies.h>
 #ifdef CONFIG_TRACEPOINTS
 #include <linux/tracepoint.h>
 #endif
@@ -170,13 +196,18 @@ static const char TARGET_PKG[] = "com.eltavine.duckdetector";
 #include "rkpvb_apps.h"
 
 // ---- module parameters (filled by the loader, derived only from TARGET_PKG) ----
-static unsigned long bp_addr;   // VA of X509_get_ext_by_OBJ in every zygote child
+static unsigned long bp_addr;   // VA of i2d_ASN1_OCTET_STRING in every zygote child
 module_param(bp_addr, ulong, 0444);
-MODULE_PARM_DESC(bp_addr, "user VA of X509_get_ext_by_OBJ (from the helper)");
+MODULE_PARM_DESC(bp_addr, "user VA of i2d_ASN1_OCTET_STRING (from the helper)");
 
 static int duck_uid = -1;       // Duck's full uid; appid = duck_uid % RKPVB_AID_USER_OFFSET
 module_param(duck_uid, int, 0444);
 MODULE_PARM_DESC(duck_uid, "Duck Detector's uid, resolved by the loader from the package");
+
+// Opt-in broad mode; the existing Duck/picked-app behavior remains available to old callers.
+static bool all_apps;
+module_param(all_apps, bool, 0444);
+MODULE_PARM_DESC(all_apps, "cover all app, SDK sandbox and isolated UIDs across Android users");
 
 static int debug;               // 1 = chatty dmesg
 module_param(debug, int, 0644);
@@ -184,8 +215,9 @@ MODULE_PARM_DESC(debug, "verbose logging");
 
 #define dlog(fmt, ...) do { if (debug) pr_info(RKPVB_TAG fmt, ##__VA_ARGS__); } while (0)
 
-// How many RKP extension lookups have been returned as absent since load.
-// Kept under the existing read-only parameter name for loader compatibility.
+// How many vb_state rewrites Duck has received since load: read-only proof
+// that the patch is applied, shown by the WebUI next to the real value
+// ("orange, Duck sees green"). Writing it is refused.
 static atomic_t patched_count = ATOMIC_INIT(0);
 static int patched_get(char *buf, const struct kernel_param *kp)
 {
@@ -200,7 +232,7 @@ static const struct kernel_param_ops patched_ops = {
 	.get = patched_get,
 };
 module_param_cb(patched, &patched_ops, NULL, 0444);
-MODULE_PARM_DESC(patched, "RKP provisioning-extension lookups hidden since load (read-only)");
+MODULE_PARM_DESC(patched, "vb_state rewrites since load (read-only)");
 
 static bool shutting_down;
 
@@ -221,9 +253,12 @@ static void copy_pkg(char *dst, const char *src, size_t len)
 // Copies the target's package into pkg when asked.
 static int target_of(kuid_t uid, char *pkg, size_t len)
 {
-	int appid = (int)(__kuid_val(uid) % RKPVB_AID_USER_OFFSET), i, r = -1;
+	unsigned int raw_uid = __kuid_val(uid);
+	int appid = (int)(raw_uid % RKPVB_AID_USER_OFFSET), i, r = -1;
 	unsigned long flags;
 
+	if (READ_ONCE(all_apps))
+		return rkpvb_all_app_uid(raw_uid) ? 2 : -1;
 	if (appid < RKPVB_AID_APP_START || appid > RKPVB_AID_APP_END)
 		return -1;
 	if (duck_uid >= 0 && appid == duck_uid % RKPVB_AID_USER_OFFSET) {
@@ -321,17 +356,19 @@ out:
 	spin_unlock_irqrestore(&tracked_lock, flags);
 }
 
-// ---- exact RKP provisioning-info OID matching -----------------------------
-// Pure byte logic, separately exercised by tests/rkpvb_oid.test.sh.
-#include "rkpvb_oid.h"
+// ---- CBOR surgery on the parsed extension value ---------------------------
+// Pure byte logic, kept in its own header so tests/rkpvb_cbor.test.sh can run it
+// on the build host against real-shaped provisioning maps.
+#include "rkpvb_cbor.h"
 
 // ---- user memory access that works on tagged pointers (atomic context) -----
 // Android tags heap pointers: TBI puts 0xb4 in the top byte of every malloc()
 // result (MTE, when on, puts a tag there too). The kernel's
 // copy_{from,to}_user_nofault() now range-check the raw address with
 // __access_ok() (6.1.y since ~6.1.150, 6.12, 6.18), which rejects every
-// tagged pointer. ASN.1 objects and their data can come from BoringSSL's malloc,
-// so range-check the untagged address
+// tagged pointer. The ASN1_STRING and its data come from BoringSSL's malloc,
+// so the first build could not read a single one ("cannot read the
+// ASN1_STRING") and never patched anything. Range-check the untagged address
 // here, then access through the original pointer: the arm64 uaccess routines
 // keep the tag (they only clear bit 55), so an MTE process stays tag-correct.
 #ifdef TASK_SIZE_MAX
@@ -359,6 +396,17 @@ static int peek_user(void *dst, unsigned long uaddr, size_t n)
 		return -EFAULT;
 	pagefault_disable();
 	left = __copy_from_user_inatomic(dst, (const void __user *)uaddr, n);
+	pagefault_enable();
+	return left ? -EFAULT : 0;
+}
+
+static int poke_user(unsigned long uaddr, const void *src, size_t n)
+{
+	unsigned long left;
+	if (!uaddr || !user_range_ok(uaddr, n))
+		return -EFAULT;
+	pagefault_disable();
+	left = __copy_to_user_inatomic((void __user *)uaddr, src, n);
 	pagefault_enable();
 	return left ? -EFAULT : 0;
 }
@@ -455,82 +503,86 @@ static void rkpvb_step_over(struct pt_regs *regs)
 }
 
 // ---- the breakpoint handler (atomic context) ------------------------------
-// K60's Android 15 Conscrypt OBJ_cmp reads ASN1_OBJECT length at +0x14 and
-// data at +0x18. The preceding fields preserve those verified offsets.
-struct asn1_object_peek {
-	unsigned long sn;
-	unsigned long ln;
-	int nid;
-	int length;
-	unsigned long data;
-};
+// struct asn1_string_st { int length; int type; unsigned char *data; long flags; }
+struct asn1_string_peek { int length; int type; unsigned long data; };
+
+#define PATCH_MAX 512   // the provisioning map is ~20-200 bytes
 
 // What one hit did, for the debug=1 log line (one per hit, rate-limited).
 enum hit_result {
-	HIT_UNTRACKED, HIT_NOT_TARGET, HIT_BAD_OBJECT, HIT_BAD_SIZE,
-	HIT_READ_FAIL, HIT_OTHER_OID, HIT_RKP_HIDDEN,
+	HIT_UNTRACKED, HIT_NOT_TARGET, HIT_BAD_PTR, HIT_SIZE, HIT_READ_FAIL,
+	HIT_NO_EDIT, HIT_GREEN, HIT_KEY8_HIDDEN, HIT_WRITE_FAIL,
 };
 static const char * const hit_name[] = {
-	"untracked process", "argv[0] is not the app", "cannot read ASN1_OBJECT",
-	"OID size out of range", "cannot read OID bytes", "different OID",
-	"RKP provisioning extension -> absent",
+	"untracked process", "argv[0] is not the app", "cannot read the ASN1_STRING",
+	"value size out of range", "cannot read the value", "no vb_state edit",
+	"vb_state -> green", "vb_state key 8 -> 9", "cannot write the value",
 };
 struct hit_info {
 	enum hit_result result;
-	unsigned long ptr;                       // x1 (the ASN1_OBJECT*), as passed
-	int len;                                 // ASN1_OBJECT->length, when read
+	unsigned long ptr;                       // x0 (the ASN1_STRING*), as passed
+	int len;                                 // ASN1_STRING->length, when read
 	int nhead;                               // bytes of head[] filled
-	unsigned char head[RKPVB_PROVISIONING_OID_LEN];
+	unsigned char head[8];                   // first bytes of the value
 };
 
-// Return true only when control flow was redirected to the caller with -1.
-static bool rkpvb_hide_hit(struct pt_regs *regs, struct hit_info *hi)
+// Rewrite only the current eligible app's parsed extension buffer on a breakpoint hit.
+static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
 {
-	struct asn1_object_peek object;
-	unsigned char oid[RKPVB_PROVISIONING_OID_LEN];
+	struct asn1_string_peek st;
+	unsigned long obj;
+	unsigned char kbuf[PATCH_MAX];
 	char pkg[RKPVB_PKG_MAX];
-	int tgt;
+	int newlen, tgt;
+	bool did_edit;
+	bool broad = READ_ONCE(all_apps);
 	pid_t tgid = current->tgid;
 	u64 born = proc_born(current);
-	char state = tgid_state(tgid, born);
+	char state = broad ? 'Y' : tgid_state(tgid, born);
 
 	hi->result = HIT_UNTRACKED;
 	if (!state)
-		return false;                         // not a process we track
-	tgt = target_of(current_uid(), pkg, sizeof(pkg));
+		return;                              // not a process we track
+	tgt = target_of(current_uid(), broad ? NULL : pkg, sizeof(pkg));
 	if (tgt < 0)
-		return false;                         // its app was taken off the list
+		return;                              // its app was taken off the list
 	hi->result = HIT_NOT_TARGET;
-	if (state != 'Y') {                      // not confirmed yet: check argv[0]
+	if (!broad && state != 'Y') {            // selected mode confirms argv[0]
 		if (!cmdline_matches(pkg, tgt > 0))
-			return false;
+			return;
 		set_tgid_state(tgid, born, 'Y');
 		dlog("confirmed pid=%d (%s)\n", tgid, pkg);
 	}
 
-	hi->result = HIT_BAD_OBJECT;
-	hi->ptr = regs->regs[1];                 // x1 = ASN1_OBJECT*
-	if (peek_user(&object, hi->ptr, sizeof(object)))
-		return false;
-	hi->len = object.length;
-	hi->result = HIT_BAD_SIZE;
-	if (object.length != RKPVB_PROVISIONING_OID_LEN || !object.data)
-		return false;
+	hi->result = HIT_BAD_PTR;
+	obj = regs->regs[0];                     // x0 = ASN1_STRING*
+	hi->ptr = obj;
+	if (peek_user(&st, obj, sizeof(st)))
+		return;
+	hi->len = st.length;
+	hi->result = HIT_SIZE;
+	if (st.length <= 0 || st.length > (int)sizeof(kbuf) || !st.data)
+		return;
 	hi->result = HIT_READ_FAIL;
-	if (peek_user(oid, object.data, sizeof(oid)))
-		return false;
-	hi->nhead = sizeof(oid);
-	memcpy(hi->head, oid, sizeof(oid));
-	hi->result = HIT_OTHER_OID;
-	if (!rkpvb_is_provisioning_oid(oid, sizeof(oid)))
-		return false;
+	if (peek_user(kbuf, st.data, st.length))
+		return;
+	hi->nhead = min_t(int, st.length, (int)sizeof(hi->head));
+	memcpy(hi->head, kbuf, hi->nhead);
 
-	// X509_get_ext_by_OBJ returns int. Skip its untouched entry and report the
-	// exact result BoringSSL uses for "no matching extension".
-	regs->regs[0] = (unsigned long)-1;
-	regs->pc = regs->regs[30];
-	hi->result = HIT_RKP_HIDDEN;
-	return true;
+	hi->result = HIT_NO_EDIT;
+	newlen = patch_vb(kbuf, st.length, &did_edit);
+	if (!did_edit)
+		return;
+
+	hi->result = HIT_WRITE_FAIL;
+	if (poke_user(st.data, kbuf, newlen))
+		return;
+	hi->result = newlen != st.length ? HIT_GREEN : HIT_KEY8_HIDDEN;
+	if (newlen != st.length) {               // tell conscrypt the new size
+		int nl = newlen;
+		if (poke_user(obj, &nl, sizeof(nl)))
+			hi->result = HIT_WRITE_FAIL;
+	}
 }
 
 static DEFINE_RATELIMIT_STATE(hit_rs, 5 * HZ, 60);
@@ -540,16 +592,14 @@ static void rkpvb_bp_handler(struct perf_event *bp,
 			     struct pt_regs *regs)
 {
 	struct hit_info hi = { 0 };
-	bool redirected;
 
-	redirected = rkpvb_hide_hit(regs, &hi);
-	if (!redirected)
-		rkpvb_step_over(regs);               // execute the original first insn
-	if (redirected)
+	rkpvb_patch_hit(regs, &hi);              // never changes control flow
+	rkpvb_step_over(regs);                   // always: move the thread on
+	if (hi.result == HIT_GREEN || hi.result == HIT_KEY8_HIDDEN)
 		atomic_inc(&patched_count);
 
 	if (debug && __ratelimit(&hit_rs))
-		pr_info(RKPVB_TAG "hit pid=%d tid=%d x1=%lx len=%d head=%*phN: %s\n",
+		pr_info(RKPVB_TAG "hit pid=%d tid=%d x0=%lx len=%d head=%*phN: %s\n",
 			current->tgid, current->pid, hi.ptr, hi.len, hi.nhead, hi.head,
 			hit_name[hi.result]);
 }
@@ -557,12 +607,16 @@ static void rkpvb_bp_handler(struct perf_event *bp,
 // ---- arming / freeing (process context: mutex OK) -------------------------
 struct armed {
 	struct list_head node;
+	struct hlist_node hash_node;
 	struct perf_event *bp;
 	struct task_struct *task;
 };
 
 static LIST_HEAD(armed_list);
+static DEFINE_HASHTABLE(armed_hash, 12);
 static DEFINE_MUTEX(armed_lock);
+static unsigned long last_reap;
+static unsigned int arms_since_reap;
 
 // task_works queued by the kprobes and not yet run. Their callback is module
 // code, so exit waits for this to reach zero before the module can go.
@@ -571,6 +625,7 @@ static atomic_t pending_tw = ATOMIC_INIT(0);
 static void arm_free_locked(struct armed *a)   // armed_lock held
 {
 	list_del(&a->node);
+	hash_del(&a->hash_node);
 	if (a->bp)
 		unregister_hw_breakpoint(a->bp);
 	put_task_struct(a->task);
@@ -589,33 +644,46 @@ static void reap_dead(void)                     // armed_lock held
 static bool armed_locked(struct task_struct *task)   // armed_lock held
 {
 	struct armed *it;
-	list_for_each_entry(it, &armed_list, node)
+	hash_for_each_possible(armed_hash, it, hash_node, (unsigned long)task)
 		if (it->task == task)
 			return true;
 	return false;
 }
 
+// Reap periodically or after a burst, avoiding an O(N) walk for every app thread.
+static void maybe_reap_dead(void)              // armed_lock held
+{
+	if (++arms_since_reap < 64 &&
+	    !time_after(jiffies, last_reap + 5 * HZ))
+		return;
+	reap_dead();
+	arms_since_reap = 0;
+	last_reap = jiffies;
+}
+
+// Install one per-task breakpoint, serializing registration with snapshot/task_work races.
 static void arm_task(struct task_struct *task)
 {
 	struct perf_event_attr attr;
 	struct armed *a;
 	struct perf_event *bp;
-	bool keep = false;
 
-	if (READ_ONCE(shutting_down) || !bp_addr)
+	if (READ_ONCE(shutting_down) || !bp_addr || !is_target(task_uid(task)))
 		return;
 
 	mutex_lock(&armed_lock);
-	reap_dead();
-	if (armed_locked(task)) {
+	maybe_reap_dead();
+	if (READ_ONCE(shutting_down) || !pid_alive(task) ||
+	    !is_target(task_uid(task)) || armed_locked(task)) {
 		mutex_unlock(&armed_lock);
 		return;
 	}
-	mutex_unlock(&armed_lock);
 
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
-	if (!a)
+	if (!a) {
+		mutex_unlock(&armed_lock);
 		return;
+	}
 
 	hw_breakpoint_init(&attr);
 	attr.bp_addr = bp_addr;
@@ -626,28 +694,18 @@ static void arm_task(struct task_struct *task)
 	if (IS_ERR_OR_NULL(bp)) {                // NULL: kernel built without hw breakpoints
 		dlog("register bp on tid=%d failed: %ld\n", task->pid, PTR_ERR(bp));
 		kfree(a);
+		mutex_unlock(&armed_lock);
 		return;
 	}
 	get_task_struct(task);
 	a->bp = bp;
 	a->task = task;
 
-	// Re-check under the lock: the hot-load scan and a thread's own task_work
-	// can race to arm the same thread, and two slots on one address must never
-	// both be live; exit may also have started meanwhile.
-	mutex_lock(&armed_lock);
-	if (!READ_ONCE(shutting_down) && !armed_locked(task)) {
-		list_add(&a->node, &armed_list);
-		keep = true;
-	}
+	// Registration stays under armed_lock so a scan and task_work cannot both
+	// install the same breakpoint before either records it.
+	list_add(&a->node, &armed_list);
+	hash_add(armed_hash, &a->hash_node, (unsigned long)task);
 	mutex_unlock(&armed_lock);
-
-	if (!keep) {
-		unregister_hw_breakpoint(bp);
-		put_task_struct(task);
-		kfree(a);
-		return;
-	}
 	dlog("armed tid=%d\n", task->pid);
 }
 
@@ -685,6 +743,7 @@ static void queue_arm(struct task_struct *task)
 }
 
 // ---- kprobes (atomic context) ---------------------------------------------
+// Arm a zygote child when its credentials first enter an eligible app UID.
 static int kp_commit_creds(struct kprobe *p, struct pt_regs *regs)
 {
 	struct cred *new = (struct cred *)regs->regs[0];
@@ -695,22 +754,27 @@ static int kp_commit_creds(struct kprobe *p, struct pt_regs *regs)
 	// creds, and Duck runs dozens of shell helpers that keep its uid: tracking
 	// those would only crowd the table, since their argv[0] is never the app's.
 	if (is_target(new->uid) && !is_target(current_cred()->uid)) {
-		set_tgid_state(current->tgid, proc_born(current), 'U');
+		if (!READ_ONCE(all_apps))
+			set_tgid_state(current->tgid, proc_born(current), 'U');
 		queue_arm(current);
 		dlog("tracking pid=%d (uid %u)\n", current->tgid, __kuid_val(new->uid));
 	}
 	return 0;
 }
 
+// Arm new app-owned processes and threads before they first return to user mode.
 static int kp_wake_new(struct kprobe *p, struct pt_regs *regs)
 {
 	struct task_struct *t = (struct task_struct *)regs->regs[0];
 	if (!t || READ_ONCE(shutting_down))
 		return 0;
-	if (t->tgid == t->pid)                  // a new process, not a thread: skip
-		return 0;
-	if (tgid_state(t->tgid, proc_born(t)))
+	if (READ_ONCE(all_apps)) {
+		// A forked app child can retain an app UID without commit_creds.
+		if (is_target(task_uid(t)))
+			queue_arm(t);
+	} else if (t->tgid != t->pid && tgid_state(t->tgid, proc_born(t))) {
 		queue_arm(t);
+	}
 	return 0;
 }
 
@@ -741,9 +805,13 @@ static void tp_on_rename(void *data, struct task_struct *task, const char *comm)
 		return;
 	if (current->in_execve)                 // 4.9 to 6.18 all have it
 		return;
-	if (!is_target(current_uid()) || tgid_state(current->tgid, proc_born(current)))
+	if (!is_target(current_uid()))
 		return;
-	set_tgid_state(current->tgid, proc_born(current), 'U');
+	if (!READ_ONCE(all_apps)) {
+		if (tgid_state(current->tgid, proc_born(current)))
+			return;
+		set_tgid_state(current->tgid, proc_born(current), 'U');
+	}
 	queue_arm(current);
 	dlog("tracking pid=%d (uid %u, rename)\n", current->tgid, __kuid_val(current_uid()));
 }
@@ -751,10 +819,15 @@ static void tp_on_rename(void *data, struct task_struct *task, const char *comm)
 // A new thread of a tracked process, before it first runs: as wake_up_new_task.
 static void tp_on_fork(void *data, struct task_struct *parent, struct task_struct *child)
 {
-	if (READ_ONCE(shutting_down) || child->tgid == child->pid)
+	if (READ_ONCE(shutting_down))
 		return;
-	if (tgid_state(child->tgid, proc_born(child)))
+	if (READ_ONCE(all_apps)) {
+		if (is_target(task_uid(child)))
+			queue_arm(child);
+	} else if (child->tgid != child->pid &&
+		   tgid_state(child->tgid, proc_born(child))) {
 		queue_arm(child);
+	}
 }
 
 static int tp_hooks_on(void)
@@ -791,16 +864,33 @@ static void tp_hooks_off(void) { }
 
 static const char *hooks = "none";
 
-// ---- hot-load scan: Duck may already be running when we insmod -------------
-#define SCAN_MAX_THREADS 512
+// ---- hot-load scan: target app processes may already be running -------------
+// Count and snapshot without a fixed thread cap; new threads racing the second
+// pass are handled by the fork hook installed before this scan.
 static void scan_running(void)
 {
 	struct task_struct *g, *t, **threads;
-	int n = 0, procs = 0, i;
+	size_t capacity = 0, n = 0, i;
+	int procs = 0;
+	bool overflow = false;
 
-	threads = kcalloc(SCAN_MAX_THREADS, sizeof(*threads), GFP_KERNEL);
-	if (!threads)
+	rcu_read_lock();
+	for_each_process(g) {
+		if (!is_target(task_uid(g)))
+			continue;
+		for_each_thread(g, t)
+			capacity++;
+	}
+	rcu_read_unlock();
+	if (!capacity)
 		return;
+	if (capacity > SIZE_MAX / sizeof(*threads))
+		return;
+	threads = vzalloc(capacity * sizeof(*threads));
+	if (!threads) {
+		pr_warn(RKPVB_TAG "scan: could not allocate %zu thread references\n", capacity);
+		return;
+	}
 
 	// Track every live process with a target's appid (main process, helper
 	// processes, app zygote) and snapshot their threads under one rcu section,
@@ -810,11 +900,14 @@ static void scan_running(void)
 	for_each_process(g) {
 		if (!is_target(task_uid(g)))
 			continue;
-		set_tgid_state(g->tgid, proc_born(g), 'U');
+		if (!READ_ONCE(all_apps))
+			set_tgid_state(g->tgid, proc_born(g), 'U');
 		procs++;
 		for_each_thread(g, t) {
-			if (n >= SCAN_MAX_THREADS)
+			if (n >= capacity) {
+				overflow = true;
 				break;
+			}
 			get_task_struct(t);
 			threads[n++] = t;
 		}
@@ -825,9 +918,11 @@ static void scan_running(void)
 		arm_task(threads[i]);
 		put_task_struct(threads[i]);
 	}
-	kfree(threads);
+	vfree(threads);
+	if (overflow)
+		pr_warn(RKPVB_TAG "scan: app threads grew during snapshot; new threads use fork hook\n");
 	if (n)
-		dlog("scan: armed %d thread(s) in %d target process(es)\n", n, procs);
+		dlog("scan: examined %zu thread(s) in %d target process(es)\n", n, procs);
 }
 
 // After the apps list shrank: free the breakpoints of threads whose app is no
@@ -858,6 +953,7 @@ static void disarm_non_targets(void)
 static DEFINE_MUTEX(cfg_lock);
 static bool live;                        // init done: writes arm and disarm
 
+// Replace the legacy selected-app list without narrowing all-app coverage.
 static int apps_set(const char *val, const struct kernel_param *kp)
 {
 	struct vb_app *tab;
@@ -879,9 +975,11 @@ static int apps_set(const char *val, const struct kernel_param *kp)
 	apps_n = n;
 	spin_unlock_irqrestore(&targets_lock, flags);
 	if (live && !READ_ONCE(shutting_down)) {
-		disarm_non_targets();
-		scan_running();
-		pr_info(RKPVB_TAG "apps: %d besides Duck\n", n);
+		if (!READ_ONCE(all_apps)) {
+			disarm_non_targets();
+			scan_running();
+			pr_info(RKPVB_TAG "apps: %d besides Duck\n", n);
+		}
 	}
 	mutex_unlock(&cfg_lock);
 	kfree(tab);
@@ -980,12 +1078,10 @@ static int hooks_on(void)
 	return ret;
 }
 
+// Validate layout/address/scope, install hooks, then cover already-running apps.
 static int __init rkpvb_init(void)
 {
 	int ret;
-
-	BUILD_BUG_ON(offsetof(struct asn1_object_peek, length) != 0x14);
-	BUILD_BUG_ON(offsetof(struct asn1_object_peek, data) != 0x18);
 
 	if (!layout_ok()) {
 		pr_err(RKPVB_TAG "task_struct does not match this kernel; refusing to load\n");
@@ -995,7 +1091,7 @@ static int __init rkpvb_init(void)
 		pr_err(RKPVB_TAG "no bp_addr given; refusing to load\n");
 		return -EINVAL;
 	}
-	if (duck_uid < 0 && !apps_n) {
+	if (!all_apps && duck_uid < 0 && !apps_n) {
 		pr_err(RKPVB_TAG "no app to patch: Duck is not installed and no app was picked\n");
 		return -EINVAL;
 	}
@@ -1013,8 +1109,8 @@ static int __init rkpvb_init(void)
 	live = true;
 	mutex_unlock(&cfg_lock);
 
-	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx duck_uid=%d apps=%d hooks=%s\n",
-		bp_addr, duck_uid, apps_n, hooks);
+	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx all_apps=%d duck_uid=%d apps=%d hooks=%s\n",
+		bp_addr, all_apps, duck_uid, apps_n, hooks);
 	return 0;
 }
 
@@ -1032,4 +1128,4 @@ module_exit(rkpvb_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Najip Ali Munajat");
-MODULE_DESCRIPTION("RKP provisioning-extension hide for selected apps via per-task hw breakpoint");
+MODULE_DESCRIPTION("RKP vb_state patch for all or selected apps via per-task hw breakpoint");
