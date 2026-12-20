@@ -1,4 +1,4 @@
-name: Build RKPVB Android 16 6.12 all apps
+name: Build RKPVB Android 16 6.12 DER dual-path
 
 on:
   push:
@@ -21,6 +21,8 @@ jobs:
           set -eux
           cc -std=c11 -Wall -Wextra -Werror tests/rkpvb_all_apps.c -o /tmp/rkpvb_all_apps
           /tmp/rkpvb_all_apps
+          cc -fno-builtin -std=c11 -Wall -Wextra -Werror tests/rkpvb_der_test.c -o /tmp/rkpvb_der_test
+          /tmp/rkpvb_der_test
 
       - name: Build Android 16 Linux 6.12 object
         run: |
@@ -33,9 +35,11 @@ jobs:
           test -s lkm/kernel/rkpvb.ko
           file lkm/kernel/rkpvb.ko
           grep -aF 'parm=all_apps:' lkm/kernel/rkpvb.ko
+          grep -aF 'parm=bp_encode:' lkm/kernel/rkpvb.ko
+          grep -aF 'parm=bp_verify:' lkm/kernel/rkpvb.ko
           {
             printf 'image=%s\n' "$IMAGE_DIGEST"
-            sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h
+            sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h lkm/kernel/rkpvb_der.h
             sha256sum lkm/kernel/rkpvb.ko
             file lkm/kernel/rkpvb.ko
           } | tee build-metadata.txt

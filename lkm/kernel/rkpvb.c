@@ -200,6 +200,18 @@ static unsigned long bp_addr;   // VA of i2d_ASN1_OCTET_STRING in every zygote c
 module_param(bp_addr, ulong, 0444);
 MODULE_PARM_DESC(bp_addr, "user VA of i2d_ASN1_OCTET_STRING (from the helper)");
 
+// Optional display/verification breakpoints.  Both are inherited from zygote64
+// like bp_addr and let the module make getEncoded() see "green" while BoringSSL
+// still hashes the signed "orange" TBS.  Zero keeps the old parsed-view-only
+// behaviour for callers that do not pass them.
+static unsigned long bp_encode;  // VA of NativeCrypto_i2d_X509 in libjavacrypto.so
+module_param(bp_encode, ulong, 0444);
+MODULE_PARM_DESC(bp_encode, "user VA of NativeCrypto_i2d_X509 entry (from the helper)");
+
+static unsigned long bp_verify;  // VA of x509_verify_signature in libcrypto.so
+module_param(bp_verify, ulong, 0444);
+MODULE_PARM_DESC(bp_verify, "user VA of x509_verify_signature entry (from the helper)");
+
 static int duck_uid = -1;       // Duck's full uid; appid = duck_uid % RKPVB_AID_USER_OFFSET
 module_param(duck_uid, int, 0444);
 MODULE_PARM_DESC(duck_uid, "Duck Detector's uid, resolved by the loader from the package");
@@ -507,6 +519,7 @@ static void rkpvb_step_over(struct pt_regs *regs)
 struct asn1_string_peek { int length; int type; unsigned long data; };
 
 #define PATCH_MAX 512   // the provisioning map is ~20-200 bytes
+#include "rkpvb_der.h"
 
 // What one hit did, for the debug=1 log line (one per hit, rate-limited).
 enum hit_result {
@@ -525,6 +538,32 @@ struct hit_info {
 	int nhead;                               // bytes of head[] filled
 	unsigned char head[8];                   // first bytes of the value
 };
+
+// Re-check the target gate used by the parsed-view hook and the two DER
+// breakpoints.  A selected-app process is only accepted after its argv[0] was
+// confirmed; broad mode uses the same all-app UID predicate as before.
+static bool rkpvb_current_eligible(void)
+{
+	bool broad = READ_ONCE(all_apps);
+	pid_t tgid = current->tgid;
+	u64 born = proc_born(current);
+	char state = broad ? 'Y' : tgid_state(tgid, born);
+	char pkg[RKPVB_PKG_MAX];
+	int tgt;
+
+	if (!state)
+		return false;
+	tgt = target_of(current_uid(), broad ? NULL : pkg, sizeof(pkg));
+	if (tgt < 0)
+		return false;
+	if (!broad && state != 'Y') {
+		if (!cmdline_matches(pkg, tgt > 0))
+			return false;
+		set_tgid_state(tgid, born, 'Y');
+		dlog("confirmed pid=%d (%s)\n", tgid, pkg);
+	}
+	return true;
+}
 
 // Rewrite only the current eligible app's parsed extension buffer on a breakpoint hit.
 static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
@@ -587,28 +626,248 @@ static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
 
 static DEFINE_RATELIMIT_STATE(hit_rs, 5 * HZ, 60);
 
+// ---- getEncoded() display DER and signed-TBS verification -------------------
+// NA 1.5.28 compares the runtime getExtensionValue() view with a fresh parse of
+// Certificate.getEncoded().  The parsed-view hook above only edits the former.
+// These two breakpoints make the second view agree without changing NA:
+//   bp_encode (NativeCrypto_i2d_X509): edit the parsed extension object to the
+//       shorter "green" CBOR before BoringSSL serialises the whole certificate.
+//       The marshaller then recalculates every enclosing DER length itself.
+//   bp_verify (x509_verify_signature): the certificate reparsed from that green
+//       DER verifies against the original signature.  For certificates whose
+//       signature was recorded when bp_encode edited them, rebuild the signed
+//       orange TBS in the CBB buffer and pass its longer length to BoringSSL.
+#define RKPVB_DER_TBS_MAX 4096
+#define RKPVB_DER_CBOR_MAX 640
+#define RKPVB_SIG_SLOTS 64
+
+struct rkpvb_sig_slot {
+	u64 hash;
+	unsigned int len;
+};
+static struct rkpvb_sig_slot rkpvb_sig_slots[RKPVB_SIG_SLOTS];
+static unsigned int rkpvb_sig_next;
+static DEFINE_SPINLOCK(rkpvb_sig_lock);
+static unsigned char rkpvb_der_in[RKPVB_DER_TBS_MAX];
+static unsigned char rkpvb_der_out[RKPVB_DER_TBS_MAX + 64];
+static unsigned char rkpvb_der_cbor[RKPVB_DER_CBOR_MAX];
+static DEFINE_SPINLOCK(rkpvb_der_lock);
+static atomic_t rkpvb_der_displayed = ATOMIC_INIT(0);
+static atomic_t rkpvb_der_verified = ATOMIC_INIT(0);
+
+// Read an ASN1_STRING through the tagged-pointer-safe user accessors and return
+// a 64-bit fingerprint of its bytes.  Used only for certificate signatures.
+static int rkpvb_signature_fp(unsigned long asn1, u64 *fp, unsigned int *lenp)
+{
+	struct asn1_string_peek st;
+	unsigned char chunk[128];
+	u64 h = 14695981039346656037ULL;
+	int off = 0, n, i;
+
+	if (peek_user(&st, asn1, sizeof(st)) || st.length <= 0 ||
+	    st.length > 1024 || !st.data)
+		return -1;
+	while (off < st.length) {
+		n = st.length - off;
+		if (n > (int)sizeof(chunk))
+			n = (int)sizeof(chunk);
+		if (peek_user(chunk, st.data + off, n))
+			return -1;
+		for (i = 0; i < n; i++) {
+			h ^= chunk[i];
+			h *= 1099511628211ULL;
+		}
+		off += n;
+	}
+	h ^= (u64)(unsigned int)st.length;
+	h *= 1099511628211ULL;
+	*fp = h;
+	*lenp = (unsigned int)st.length;
+	return 0;
+}
+
+// Remember a signature whose certificate received a green display DER.  The
+// verification hook only restores orange TBS bytes for these exact signatures;
+// an originally green hardware certificate is never touched.
+static void rkpvb_record_signature(unsigned long sig_asn1)
+{
+	u64 fp;
+	unsigned int len, flags;
+	int i;
+
+	if (rkpvb_signature_fp(sig_asn1, &fp, &len))
+		return;
+	spin_lock_irqsave(&rkpvb_sig_lock, flags);
+	for (i = 0; i < RKPVB_SIG_SLOTS; i++) {
+		if (rkpvb_sig_slots[i].len == len && rkpvb_sig_slots[i].hash == fp) {
+			spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
+			return;
+		}
+	}
+	rkpvb_sig_slots[rkpvb_sig_next].hash = fp;
+	rkpvb_sig_slots[rkpvb_sig_next].len = len;
+	rkpvb_sig_next = (rkpvb_sig_next + 1) % RKPVB_SIG_SLOTS;
+	spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
+}
+
+// Check whether this signature (and therefore this edited certificate) was
+// recorded by the getEncoded display path.
+static bool rkpvb_signature_recorded(u64 fp, unsigned int len)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+
+	spin_lock_irqsave(&rkpvb_sig_lock, flags);
+	for (i = 0; i < RKPVB_SIG_SLOTS; i++) {
+		if (rkpvb_sig_slots[i].len == len && rkpvb_sig_slots[i].hash == fp) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
+	return found;
+}
+
+// NativeCrypto_i2d_X509 entry: x2 is the X509*.  Find the RKP extension in its
+// extension stack and turn its parsed OCTET STRING from orange to green before
+// BoringSSL measures and serialises the certificate.  The signature is recorded
+// first so the later verification of the reparsed green certificate can find
+// its original signed TBS again.
+static void rkpvb_encode_hit(struct pt_regs *regs)
+{
+	unsigned long x509 = regs->regs[2];
+	unsigned long exts = 0, items = 0, ext, obj, oid_data = 0, os = 0;
+	struct asn1_string_peek st;
+	unsigned char kbuf[PATCH_MAX];
+	unsigned char oid[sizeof(rkpvb_der_rkp_oid)];
+	int count = 0, i, oid_len = 0, newlen;
+	bool did;
+
+	if (!x509 || !rkpvb_current_eligible())
+		return;
+	if (peek_user(&exts, x509 + 0xc0, sizeof(exts)) || !exts)
+		return;
+	if (peek_user(&count, exts, sizeof(count)) || count <= 0 || count > 128)
+		return;
+	if (peek_user(&items, exts + 8, sizeof(items)) || !items)
+		return;
+	for (i = 0; i < count; i++) {
+		if (peek_user(&ext, items + (unsigned long)i * 8, sizeof(ext)) || !ext)
+			continue;
+		if (peek_user(&obj, ext, sizeof(obj)) || !obj)
+			continue;
+		if (peek_user(&oid_len, obj + 0x14, sizeof(oid_len)) ||
+		    oid_len != (int)sizeof(oid))
+			continue;
+		if (peek_user(&oid_data, obj + 0x18, sizeof(oid_data)) || !oid_data)
+			continue;
+		if (peek_user(oid, oid_data, sizeof(oid)) ||
+		    memcmp(oid, rkpvb_der_rkp_oid, sizeof(oid)))
+			continue;
+		if (peek_user(&os, ext + 0x10, sizeof(os)) || !os)
+			continue;
+		if (peek_user(&st, os, sizeof(st)) || st.length <= 0 ||
+		    st.length > PATCH_MAX || !st.data)
+			continue;
+		if (peek_user(kbuf, st.data, st.length))
+			continue;
+		did = false;
+		newlen = patch_vb_orange_green(kbuf, st.length, &did);
+		if (!did)
+			continue;
+		if (poke_user(st.data, kbuf, newlen))
+			return;
+		if (poke_user(os, &newlen, sizeof(newlen)))
+			return;
+		rkpvb_record_signature(x509 + 0xd8);
+		atomic_inc(&patched_count);
+		atomic_inc(&rkpvb_der_displayed);
+		dlog("getEncoded display RKP green pid=%d len=%d->%d\n",
+		     current->tgid, st.length, newlen);
+		return;
+	}
+}
+
+// x509_verify_signature entry: x1 is the signature ASN1_STRING, x2/x3 the TBS
+// span and x4 the issuer key.  For a signature recorded by the display path,
+// rebuild the signed orange TBS in the same CBB allocation (its allocator
+// capacity is stored eight bytes before the data pointer), then hand that
+// longer span to BoringSSL.  The digest is still verified against the original
+// issuer signature; no verification return value is forged.
+static void rkpvb_verify_hit(struct pt_regs *regs)
+{
+	unsigned long sig = regs->regs[1], tbs = regs->regs[2], cap, ulen;
+	u64 fp;
+	unsigned int slen;
+	unsigned long flags;
+	int len, outlen, changed;
+
+	if (!sig || !tbs || !rkpvb_current_eligible())
+		return;
+	ulen = regs->regs[3];
+	if (ulen < 32 || ulen > RKPVB_DER_TBS_MAX)
+		return;
+	len = (int)ulen;
+	if (rkpvb_signature_fp(sig, &fp, &slen) ||
+	    !rkpvb_signature_recorded(fp, slen))
+		return;
+	if (peek_user(&cap, tbs - 8, sizeof(cap)))
+		return;
+	if (cap < (unsigned long)len + 1 || cap > 65536) {
+		dlog("verify skip: TBS capacity %lu too small for %d+1\n", cap, len);
+		return;
+	}
+	spin_lock_irqsave(&rkpvb_der_lock, flags);
+	if (!peek_user(rkpvb_der_in, tbs, len)) {
+		outlen = rkpvb_der_rewrite_tbs(rkpvb_der_in, len, RKPVB_DER_TO_ORANGE,
+					       rkpvb_der_out, (int)sizeof(rkpvb_der_out),
+					       rkpvb_der_cbor, (int)sizeof(rkpvb_der_cbor),
+					       &changed);
+		if (outlen > 0 && changed && outlen <= (int)cap &&
+		    !poke_user(tbs, rkpvb_der_out, outlen)) {
+			regs->regs[3] = (u64)outlen;
+			atomic_inc(&rkpvb_der_verified);
+			dlog("verify restored signed TBS pid=%d %d->%d\n",
+			     current->tgid, len, outlen);
+		} else if (debug) {
+			dlog("verify restore failed pid=%d len=%d rc=%d\n",
+			     current->tgid, len, outlen);
+		}
+	}
+	spin_unlock_irqrestore(&rkpvb_der_lock, flags);
+}
+
 static void rkpvb_bp_handler(struct perf_event *bp,
 			     struct perf_sample_data *data,
 			     struct pt_regs *regs)
 {
 	struct hit_info hi = { 0 };
 
-	rkpvb_patch_hit(regs, &hi);              // never changes control flow
-	rkpvb_step_over(regs);                   // always: move the thread on
-	if (hi.result == HIT_GREEN || hi.result == HIT_KEY8_HIDDEN)
-		atomic_inc(&patched_count);
+	if (regs->pc == READ_ONCE(bp_addr)) {
+		rkpvb_patch_hit(regs, &hi);              // never changes control flow
+		if (hi.result == HIT_GREEN || hi.result == HIT_KEY8_HIDDEN)
+			atomic_inc(&patched_count);
 
-	if (debug && __ratelimit(&hit_rs))
-		pr_info(RKPVB_TAG "hit pid=%d tid=%d x0=%lx len=%d head=%*phN: %s\n",
-			current->tgid, current->pid, hi.ptr, hi.len, hi.nhead, hi.head,
-			hit_name[hi.result]);
+		if (debug && __ratelimit(&hit_rs))
+			pr_info(RKPVB_TAG "hit pid=%d tid=%d x0=%lx len=%d head=%*phN: %s\n",
+				current->tgid, current->pid, hi.ptr, hi.len, hi.nhead, hi.head,
+				hit_name[hi.result]);
+	} else if (bp_encode && regs->pc == READ_ONCE(bp_encode)) {
+		rkpvb_encode_hit(regs);
+	} else if (bp_verify && regs->pc == READ_ONCE(bp_verify)) {
+		rkpvb_verify_hit(regs);
+	}
+	rkpvb_step_over(regs);                   // always: move the thread on
 }
 
 // ---- arming / freeing (process context: mutex OK) -------------------------
+#define RKPVB_BP_MAX 3
 struct armed {
 	struct list_head node;
 	struct hlist_node hash_node;
-	struct perf_event *bp;
+	struct perf_event *bps[RKPVB_BP_MAX];
+	unsigned int nbps;
 	struct task_struct *task;
 };
 
@@ -624,10 +883,12 @@ static atomic_t pending_tw = ATOMIC_INIT(0);
 
 static void arm_free_locked(struct armed *a)   // armed_lock held
 {
+	unsigned int i;
+
 	list_del(&a->node);
 	hash_del(&a->hash_node);
-	if (a->bp)
-		unregister_hw_breakpoint(a->bp);
+	for (i = 0; i < a->nbps; i++)
+		unregister_hw_breakpoint(a->bps[i]);
 	put_task_struct(a->task);
 	kfree(a);
 }
@@ -661,12 +922,14 @@ static void maybe_reap_dead(void)              // armed_lock held
 	last_reap = jiffies;
 }
 
-// Install one per-task breakpoint, serializing registration with snapshot/task_work races.
+// Install the per-task breakpoint set, serializing registration with snapshot/task_work races.
 static void arm_task(struct task_struct *task)
 {
 	struct perf_event_attr attr;
 	struct armed *a;
 	struct perf_event *bp;
+	unsigned long addrs[RKPVB_BP_MAX];
+	unsigned int i;
 
 	if (READ_ONCE(shutting_down) || !bp_addr || !is_target(task_uid(task)))
 		return;
@@ -685,20 +948,34 @@ static void arm_task(struct task_struct *task)
 		return;
 	}
 
-	hw_breakpoint_init(&attr);
-	attr.bp_addr = bp_addr;
-	attr.bp_len = HW_BREAKPOINT_LEN_4;
-	attr.bp_type = HW_BREAKPOINT_X;
-
-	bp = register_user_hw_breakpoint(&attr, rkpvb_bp_handler, NULL, task);
-	if (IS_ERR_OR_NULL(bp)) {                // NULL: kernel built without hw breakpoints
-		dlog("register bp on tid=%d failed: %ld\n", task->pid, PTR_ERR(bp));
+	addrs[0] = bp_addr;
+	addrs[1] = bp_encode;
+	addrs[2] = bp_verify;
+	for (i = 0; i < RKPVB_BP_MAX; i++) {
+		if (!addrs[i])
+			continue;
+		hw_breakpoint_init(&attr);
+		attr.bp_addr = addrs[i];
+		attr.bp_len = HW_BREAKPOINT_LEN_4;
+		attr.bp_type = HW_BREAKPOINT_X;
+		bp = register_user_hw_breakpoint(&attr, rkpvb_bp_handler, NULL, task);
+		if (IS_ERR_OR_NULL(bp)) {            // NULL: kernel built without hw breakpoints
+			dlog("register bp %u on tid=%d failed: %ld\n",
+			     i, task->pid, PTR_ERR(bp));
+			while (a->nbps)
+				unregister_hw_breakpoint(a->bps[--a->nbps]);
+			kfree(a);
+			mutex_unlock(&armed_lock);
+			return;
+		}
+		a->bps[a->nbps++] = bp;
+	}
+	if (!a->nbps) {
 		kfree(a);
 		mutex_unlock(&armed_lock);
 		return;
 	}
 	get_task_struct(task);
-	a->bp = bp;
 	a->task = task;
 
 	// Registration stays under armed_lock so a scan and task_work cannot both
@@ -1109,8 +1386,8 @@ static int __init rkpvb_init(void)
 	live = true;
 	mutex_unlock(&cfg_lock);
 
-	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx all_apps=%d duck_uid=%d apps=%d hooks=%s\n",
-		bp_addr, all_apps, duck_uid, apps_n, hooks);
+	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx all_apps=%d duck_uid=%d apps=%d hooks=%s\n",
+		bp_addr, bp_encode, bp_verify, all_apps, duck_uid, apps_n, hooks);
 	return 0;
 }
 
