@@ -1,5 +1,5 @@
 /* Check the all-app UID predicate without kernel headers or a device. */
-#include "../rs/third_party/rkp-mfr-auto-match/source/lkm/kernel/rkpvb_apps.h"
+#include "../lkm/kernel/rkpvb_apps.h"
 
 struct uid_case {
 	unsigned int uid;
