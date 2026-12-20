@@ -194,6 +194,7 @@ static const char TARGET_PKG[] = "com.eltavine.duckdetector";
 
 // The apps parameter's format and parser (pure C, tested on the host).
 #include "rkpvb_apps.h"
+#include "rkpvb_mfr.h"
 
 // ---- module parameters (filled by the loader, derived only from TARGET_PKG) ----
 static unsigned long bp_addr;   // VA of i2d_ASN1_OCTET_STRING in every zygote child
@@ -1097,6 +1098,183 @@ static void queue_arm(struct task_struct *task)
 	}
 }
 
+// ---- the manufacturer an app reads through Build (rkpvb_mfr.h) -------------
+// The config ("mfr" parameter) is swapped whole under mfr_lock; the kprobe reads
+// what it needs under it, and the rewrite works from a copy.
+static struct mfr_cfg *mfr_cfg;
+static DEFINE_SPINLOCK(mfr_lock);
+static atomic_t mfr_done = ATOMIC_INIT(0);   // objects rewritten since load
+static atomic_t mfr_starts = ATOMIC_INIT(0); // app starts that were given a value
+
+struct mfr_work {
+	struct callback_head cb;
+	int idx;
+};
+
+// One String object, in the app's own memory (task_work: the app itself, before
+// it runs any code; may fault, so the page is copied on write here): only when it
+// still is that String holding exactly the value zygote left in it.
+static int mfr_rewrite(unsigned int klass, const struct mfr_obj *o, const char *nv, int nl)
+{
+	unsigned long a = o->addr;
+	int cap = rkpvb_mfr_step(o->len) * 8 - 16;
+	char cur[RKPVB_MFR_VAL], out[RKPVB_MFR_VAL + 8];
+	u32 hdr[4], nh[2];
+
+	if (!user_range_ok(a, 16 + cap))
+		return -EFAULT;
+	if (copy_from_user(hdr, (const void __user *)a, sizeof(hdr)))
+		return -EFAULT;
+	if (hdr[0] != klass || hdr[2] != (u32)o->len << 1)
+		return -ESRCH;                  // not that String (any more)
+	if (copy_from_user(cur, (const void __user *)(a + 16), o->len) || memcmp(cur, o->old, o->len))
+		return -ESRCH;
+	memset(out, 0, sizeof(out));
+	memcpy(out, nv, nl);
+	if (copy_to_user((void __user *)(a + 16), out, cap))
+		return -EFAULT;
+	nh[0] = (u32)nl << 1;                   // the length, compressed (8-bit) characters
+	nh[1] = 0;                              // the cached hash: worked out again on first use
+	if (copy_to_user((void __user *)(a + 8), nh, sizeof(nh)))
+		return -EFAULT;
+	return 0;
+}
+
+static void mfr_apply(int idx)
+{
+	struct {
+		unsigned int klass;
+		int nobjs, len;
+		struct mfr_obj objs[RKPVB_MFR_OBJS];
+		bool fit[RKPVB_MFR_OBJS];
+		char val[RKPVB_MFR_VAL + 1];
+	} job;
+	unsigned long flags;
+	int i, n = 0;
+
+	job.nobjs = 0;
+	spin_lock_irqsave(&mfr_lock, flags);
+	if (mfr_cfg && idx >= 1 && idx <= 2) {
+		job.klass = mfr_cfg->klass;
+		job.nobjs = mfr_cfg->nobjs;
+		job.len = mfr_cfg->val_len[idx - 1];
+		memcpy(job.val, mfr_cfg->val[idx - 1], sizeof(job.val));
+		for (i = 0; i < job.nobjs; i++) {
+			job.objs[i] = mfr_cfg->objs[i];
+			job.fit[i] = rkpvb_mfr_fits(mfr_cfg, &mfr_cfg->objs[i], idx);
+		}
+	}
+	spin_unlock_irqrestore(&mfr_lock, flags);
+	for (i = 0; i < job.nobjs; i++) {
+		int r = job.fit[i] ? mfr_rewrite(job.klass, &job.objs[i], job.val, job.len) : 1;
+		if (!r)
+			n++;
+		dlog("mfr: pid=%d 0x%x %s -> %s: %d\n", current->tgid, job.objs[i].addr, job.objs[i].old, job.val, r);
+	}
+	if (n) {
+		atomic_add(n, &mfr_done);
+		atomic_inc(&mfr_starts);
+	}
+}
+
+static void mfr_tw(struct callback_head *head)
+{
+	struct mfr_work *w = container_of(head, struct mfr_work, cb);
+	if (!(current->flags & PF_EXITING))
+		mfr_apply(w->idx);
+	kfree(w);
+	atomic_dec(&pending_tw);                // last touch; exit waits for zero
+}
+
+// atomic context: a zygote64 child taking app uid uid. Which value it gets, if any.
+static void mfr_maybe_queue(kuid_t uid)
+{
+	int appid = (int)(__kuid_val(uid) % RKPVB_AID_USER_OFFSET), idx = 0, zp = 0;
+	struct mfr_work *w;
+	unsigned long flags;
+	pid_t ppid;
+
+	if (appid < RKPVB_MFR_APP_START || appid > RKPVB_MFR_APP_END || READ_ONCE(shutting_down))
+		return;
+	spin_lock_irqsave(&mfr_lock, flags);
+	if (mfr_cfg) {
+		zp = mfr_cfg->zpid;
+		idx = rkpvb_mfr_pick(mfr_cfg, appid);
+	}
+	spin_unlock_irqrestore(&mfr_lock, flags);
+	if (!idx)
+		return;
+	rcu_read_lock();
+	ppid = task_tgid_nr(rcu_dereference(current->real_parent));
+	rcu_read_unlock();
+	if (ppid != zp)                         // another zygote, or zygote64 restarted since the loader looked
+		return;
+	w = kzalloc(sizeof(*w), GFP_ATOMIC);
+	if (!w)
+		return;
+	w->idx = idx;
+	init_task_work(&w->cb, mfr_tw);
+	atomic_inc(&pending_tw);
+	if (task_work_add(current, &w->cb, RKPVB_TWA)) {
+		atomic_dec(&pending_tw);
+		kfree(w);
+	}
+}
+
+static int mfr_set(const char *val, const struct kernel_param *kp)
+{
+	struct mfr_cfg *n = kzalloc(sizeof(*n), GFP_KERNEL), *old;
+	unsigned long flags;
+	int r;
+
+	if (!n)
+		return -ENOMEM;
+	r = rkpvb_parse_mfr(val, n);
+	if (r < 0) {
+		kfree(n);
+		return -EINVAL;
+	}
+	if (!r) {                               // "": rewriting off
+		kfree(n);
+		n = NULL;
+	}
+	spin_lock_irqsave(&mfr_lock, flags);
+	old = mfr_cfg;
+	mfr_cfg = n;
+	spin_unlock_irqrestore(&mfr_lock, flags);
+	kfree(old);
+	return 0;
+}
+
+static int mfr_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int zp = 0, nobjs = 0, nmap = 0;
+
+	spin_lock_irqsave(&mfr_lock, flags);
+	if (mfr_cfg) {
+		zp = mfr_cfg->zpid;
+		nobjs = mfr_cfg->nobjs;
+		nmap = mfr_cfg->nmap;
+	}
+	spin_unlock_irqrestore(&mfr_lock, flags);
+	if (!nobjs)
+		return scnprintf(buf, PAGE_SIZE, "off\n");
+	return scnprintf(buf, PAGE_SIZE, "zp=%d objs=%d ranges=%d starts=%d done=%d\n", zp, nobjs, nmap,
+			 atomic_read(&mfr_starts), atomic_read(&mfr_done));
+}
+
+static const struct kernel_param_ops mfr_ops = {
+	.set = mfr_set,
+	.get = mfr_get,
+};
+module_param_cb(mfr, &mfr_ops, NULL, 0600);
+MODULE_PARM_DESC(mfr, "Build manufacturer per app (rkpvb_mfr.h; root only; writable while loaded)");
+// the loader writes "mfr" right after the load (it can be longer than a load's parameters): set, the object loads for
+// Build's manufacturer alone, with no Duck and no picked app
+static int mfr_pending;
+module_param(mfr_pending, int, 0400);
+
 // ---- kprobes (atomic context) ---------------------------------------------
 // Arm a zygote child when its credentials first enter an eligible app UID.
 static int kp_commit_creds(struct kprobe *p, struct pt_regs *regs)
@@ -1114,6 +1292,9 @@ static int kp_commit_creds(struct kprobe *p, struct pt_regs *regs)
 		queue_arm(current);
 		dlog("tracking pid=%d (uid %u)\n", current->tgid, __kuid_val(new->uid));
 	}
+	// zygote64 (root) specialising a child into an app: Build's manufacturer
+	if (uid_eq(current_cred()->uid, GLOBAL_ROOT_UID) && !uid_eq(new->uid, GLOBAL_ROOT_UID))
+		mfr_maybe_queue(new->uid);
 	return 0;
 }
 
@@ -1160,6 +1341,8 @@ static void tp_on_rename(void *data, struct task_struct *task, const char *comm)
 		return;
 	if (current->in_execve)                 // 4.9 to 6.18 all have it
 		return;
+	if (current->pid == current->tgid)      // Build's manufacturer (a rewrite twice changes nothing)
+		mfr_maybe_queue(current_uid());
 	if (!is_target(current_uid()))
 		return;
 	if (!READ_ONCE(all_apps)) {
@@ -1390,6 +1573,8 @@ static void rkpvb_teardown(void)
 	list_for_each_entry_safe(a, tmp, &armed_list, node)
 		arm_free_locked(a);
 	mutex_unlock(&armed_lock);
+	kfree(mfr_cfg);
+	mfr_cfg = NULL;
 }
 
 // A custom build is only as right as the source and config it came from. Read
@@ -1446,8 +1631,8 @@ static int __init rkpvb_init(void)
 		pr_err(RKPVB_TAG "no bp_addr given; refusing to load\n");
 		return -EINVAL;
 	}
-	if (!all_apps && duck_uid < 0 && !apps_n) {
-		pr_err(RKPVB_TAG "no app to patch: Duck is not installed and no app was picked\n");
+	if (!all_apps && duck_uid < 0 && !apps_n && !mfr_cfg && !mfr_pending) {
+		pr_err(RKPVB_TAG "no app to patch: Duck is not installed, no app was picked and no manufacturer given\n");
 		return -EINVAL;
 	}
 	mutex_lock(&cfg_lock);
@@ -1464,8 +1649,8 @@ static int __init rkpvb_init(void)
 	live = true;
 	mutex_unlock(&cfg_lock);
 
-	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx all_apps=%d duck_uid=%d apps=%d hooks=%s\n",
-		bp_addr, bp_encode, bp_verify, all_apps, duck_uid, apps_n, hooks);
+	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx all_apps=%d duck_uid=%d apps=%d mfr=%s hooks=%s\n",
+		bp_addr, bp_encode, bp_verify, all_apps, duck_uid, apps_n, mfr_cfg ? "on" : "off", hooks);
 	return 0;
 }
 

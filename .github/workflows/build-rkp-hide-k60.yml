@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - codex-rkp-hide-k60-20261220
+      - test-op15-all-apps-mfr
   workflow_dispatch:
 
 permissions:
@@ -37,9 +38,10 @@ jobs:
           grep -aF 'parm=all_apps:' lkm/kernel/rkpvb.ko
           grep -aF 'parm=bp_encode:' lkm/kernel/rkpvb.ko
           grep -aF 'parm=bp_verify:' lkm/kernel/rkpvb.ko
+          grep -aF 'parm=mfr:' lkm/kernel/rkpvb.ko
           {
             printf 'image=%s\n' "$IMAGE_DIGEST"
-            sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h lkm/kernel/rkpvb_der.h
+            sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h lkm/kernel/rkpvb_der.h lkm/kernel/rkpvb_mfr.h
             sha256sum lkm/kernel/rkpvb.ko
             file lkm/kernel/rkpvb.ko
           } | tee build-metadata.txt
