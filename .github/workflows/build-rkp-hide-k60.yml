@@ -1,4 +1,7 @@
-name: Build RKPVB Android 16 6.12 DER dual-path
+name: Build RKPVB kernel objects (upstream main)
+
+# Builds the kernel object of upstream main (Najip/RKP-Mfr-Auto-Match, b9a4ddb): the vb_state patch plus the
+# per-app Build.MANUFACTURER rewrite (mfr). The sources under lkm/kernel are upstream's, unchanged.
 
 on:
   push:
@@ -10,44 +13,71 @@ permissions:
   contents: read
 
 jobs:
-  android16_6_12:
+  # The object's parsers (apps, CBOR edit, mfr) are plain C: upstream's host tests compile and run the very same code.
+  host-tests:
+    name: Host tests
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify all-app UID policy
+      - name: Run upstream parser tests
         run: |
           set -eux
-          cc -std=c11 -Wall -Wextra -Werror tests/rkpvb_all_apps.c -o /tmp/rkpvb_all_apps
-          /tmp/rkpvb_all_apps
-          cc -fno-builtin -std=c11 -Wall -Wextra -Werror tests/rkpvb_der_test.c -o /tmp/rkpvb_der_test
-          /tmp/rkpvb_der_test
+          for t in tests/rkpvb_apps.test.sh tests/rkpvb_cbor.test.sh tests/rkpvb_mfr.test.sh; do
+            sh "$t"
+          done
 
-      - name: Build Android 16 Linux 6.12 object
+  # One rkpvb.ko per GKI KMI, in the matching ddk-min container. Every KMI must produce an object: RS ships all eight.
+  lkm:
+    name: LKM ${{ matrix.kmi }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    env:
+      DDK_TAG: "20260828"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build rkpvb.ko in the ${{ matrix.kmi }} container
         run: |
           set -eux
-          IMG='ghcr.io/ylarod/ddk-min:android16-6.12-20260828'
+          IMG="ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-${DDK_TAG}"
           docker pull "$IMG"
           IMAGE_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMG")"
           docker run --rm --privileged -v "$PWD/lkm/kernel:/src" -w /src "$IMG" \
             sh -lc 'make clean >/dev/null 2>&1 || true; CONFIG_KSU=m CC=clang make -j"$(nproc)"; llvm-strip -d rkpvb.ko; llvm-readelf -h rkpvb.ko; llvm-readelf -p .modinfo rkpvb.ko'
           test -s lkm/kernel/rkpvb.ko
           file lkm/kernel/rkpvb.ko
-          grep -aF 'parm=all_apps:' lkm/kernel/rkpvb.ko
-          grep -aF 'parm=bp_encode:' lkm/kernel/rkpvb.ko
-          grep -aF 'parm=bp_verify:' lkm/kernel/rkpvb.ko
+          # upstream main's object: mfr and apps are in, the discarded local all-app and DER parameters are not
+          grep -aF 'parm=mfr:' lkm/kernel/rkpvb.ko
+          grep -aF 'parm=apps:' lkm/kernel/rkpvb.ko
+          ! grep -aF 'parm=all_apps:' lkm/kernel/rkpvb.ko
+          ! grep -aF 'parm=bp_encode:' lkm/kernel/rkpvb.ko
+          ! grep -aF 'parm=bp_verify:' lkm/kernel/rkpvb.ko
           {
+            printf 'kmi=%s\n' "${{ matrix.kmi }}"
             printf 'image=%s\n' "$IMAGE_DIGEST"
-            sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h lkm/kernel/rkpvb_der.h
+            sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h lkm/kernel/rkpvb_mfr.h
             sha256sum lkm/kernel/rkpvb.ko
             file lkm/kernel/rkpvb.ko
           } | tee build-metadata.txt
 
-      - name: Upload Android 16 Linux 6.12 object
+      - name: Upload ${{ matrix.kmi }} object
         uses: actions/upload-artifact@v4
         with:
-          name: rkpvb-all-apps-android16-6.12
+          name: ko-${{ matrix.kmi }}
           path: |
             lkm/kernel/rkpvb.ko
             build-metadata.txt
