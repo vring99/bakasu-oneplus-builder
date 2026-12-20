@@ -692,7 +692,8 @@ static int rkpvb_signature_fp(unsigned long asn1, u64 *fp, unsigned int *lenp)
 static void rkpvb_record_signature(unsigned long sig_asn1)
 {
 	u64 fp;
-	unsigned int len, flags;
+	unsigned long flags;
+	unsigned int len;
 	int i;
 
 	if (rkpvb_signature_fp(sig_asn1, &fp, &len))
