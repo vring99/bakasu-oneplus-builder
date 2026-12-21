@@ -135,7 +135,7 @@ static int patch_vb(unsigned char *buf, int len, bool *did_edit)
 
 // Remove RKP provisioning map key 3 (manufacturer text string) in place while
 // keeping required keys (1, 4, 8) and definite-length CBOR structure valid.
-static int patch_hide_mfr(unsigned char *buf, int len, bool *did_edit)
+static inline int patch_hide_mfr(unsigned char *buf, int len, bool *did_edit)
 {
 	u64 pairs, kval, vval, i;
 	int hdr, khdr, vhdr, kmt, vmt, klen, vlen, off;
