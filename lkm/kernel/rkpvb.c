@@ -179,6 +179,8 @@
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <linux/jiffies.h>
+#include <linux/workqueue.h>
+#include <linux/ktime.h>
 #ifdef CONFIG_TRACEPOINTS
 #include <linux/tracepoint.h>
 #endif
@@ -766,7 +768,10 @@ static void rkpvb_record_signature(unsigned long sig_asn1,
 	spin_lock_irqsave(&rkpvb_sig_lock, flags);
 	for (i = 0; i < RKPVB_SIG_SLOTS; i++) {
 		if (rkpvb_sig_slots[i].len == len && rkpvb_sig_slots[i].hash == fp &&
-		    rkpvb_sig_slots[i].tgid == current->tgid) {
+		    rkpvb_sig_slots[i].tgid == current->tgid &&
+		    rkpvb_sig_slots[i].mm == (unsigned long)current->mm) {
+			rkpvb_sig_slots[i].tbs = tbs;
+			rkpvb_sig_slots[i].tbs_len = tbs_len;
 			spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
 			return;
 		}
@@ -1013,45 +1018,44 @@ static void rkpvb_bp_handler(struct perf_event *bp,
 	rkpvb_step_over(regs);                   // always: move the thread on
 }
 
-// ---- arming / freeing (process context: mutex OK) -------------------------
+// ---- arming / freeing (process context: lock-free bp register/unregister) -
 #define RKPVB_BP_MAX 3
 struct armed {
 	struct list_head node;
 	struct hlist_node hash_node;
 	struct perf_event *bps[RKPVB_BP_MAX];
 	unsigned int nbps;
+	bool installing;
+	bool cancel;
 	struct task_struct *task;
 };
 
 static LIST_HEAD(armed_list);
 static DEFINE_HASHTABLE(armed_hash, 12);
 static DEFINE_MUTEX(armed_lock);
-static unsigned long last_reap;
-static unsigned int arms_since_reap;
+static atomic_t armed_now = ATOMIC_INIT(0);
+static atomic_t arm_total = ATOMIC_INIT(0);
+static atomic_t arm_fail = ATOMIC_INIT(0);
+static atomic_t reap_total = ATOMIC_INIT(0);
+static atomic64_t arm_max_us = ATOMIC64_INIT(0);
+static atomic_t arm_inflight = ATOMIC_INIT(0);
 
 // task_works queued by the kprobes and not yet run. Their callback is module
 // code, so exit waits for this to reach zero before the module can go.
 static atomic_t pending_tw = ATOMIC_INIT(0);
 
-static void arm_free_locked(struct armed *a)   // armed_lock held
-{
-	unsigned int i;
-
-	list_del(&a->node);
-	hash_del(&a->hash_node);
-	for (i = 0; i < a->nbps; i++)
-		unregister_hw_breakpoint(a->bps[i]);
-	put_task_struct(a->task);
-	kfree(a);
-}
-
-// reap entries whose task has exited; bounds memory without an exit kprobe.
-static void reap_dead(void)                     // armed_lock held
+static void arm_free_list(struct list_head *dead)
 {
 	struct armed *a, *tmp;
-	list_for_each_entry_safe(a, tmp, &armed_list, node)
-		if (a->task->exit_state || !pid_alive(a->task))
-			arm_free_locked(a);
+	unsigned int i;
+
+	list_for_each_entry_safe(a, tmp, dead, node) {
+		list_del(&a->node);
+		for (i = 0; i < a->nbps; i++)
+			unregister_hw_breakpoint(a->bps[i]);
+		put_task_struct(a->task);
+		kfree(a);
+	}
 }
 
 static bool armed_locked(struct task_struct *task)   // armed_lock held
@@ -1063,46 +1067,103 @@ static bool armed_locked(struct task_struct *task)   // armed_lock held
 	return false;
 }
 
-// Reap periodically or after a burst, avoiding an O(N) walk for every app thread.
-static void maybe_reap_dead(void)              // armed_lock held
+static struct delayed_work reap_work;
+static bool reap_work_on;
+
+// Async dead-thread reaper: detaches exited entries under a short lock and
+// unregisters hardware breakpoints outside armed_lock so app threads never stall.
+static void reap_work_fn(struct work_struct *work)
 {
-	if (++arms_since_reap < 64 &&
-	    !time_after(jiffies, last_reap + 5 * HZ))
+	LIST_HEAD(dead);
+	struct armed *a, *tmp;
+	int n = 0;
+
+	if (READ_ONCE(shutting_down))
 		return;
-	reap_dead();
-	arms_since_reap = 0;
-	last_reap = jiffies;
+
+	mutex_lock(&armed_lock);
+	list_for_each_entry_safe(a, tmp, &armed_list, node) {
+		if (!a->installing && (a->task->exit_state || !pid_alive(a->task))) {
+			list_move(&a->node, &dead);
+			hash_del(&a->hash_node);
+			atomic_dec(&armed_now);
+			n++;
+		}
+	}
+	mutex_unlock(&armed_lock);
+
+	if (n) {
+		arm_free_list(&dead);
+		atomic_add(n, &reap_total);
+	}
+
+	if (!READ_ONCE(shutting_down))
+		schedule_delayed_work(&reap_work, 10 * HZ);
 }
 
-// Install the per-task breakpoint set, serializing registration with snapshot/task_work races.
+static int stats_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d\n",
+			 atomic_read(&armed_now), atomic_read(&arm_total),
+			 atomic_read(&arm_fail), (long long)atomic64_read(&arm_max_us),
+			 atomic_read(&reap_total), atomic_read(&rkpvb_der_displayed),
+			 atomic_read(&rkpvb_der_verified));
+}
+static int stats_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+static const struct kernel_param_ops stats_ops = {
+	.set = stats_set,
+	.get = stats_get,
+};
+module_param_cb(stats, &stats_ops, NULL, 0444);
+MODULE_PARM_DESC(stats, "rkpvb runtime arm/reap/der counters (read-only)");
+
+// Install the per-task breakpoint set outside armed_lock so bursts of new app
+// threads arm concurrently without serializing on a single global mutex.
 static void arm_task(struct task_struct *task)
 {
 	struct perf_event_attr attr;
 	struct armed *a;
-	struct perf_event *bp;
+	struct perf_event *bp, *local_bps[RKPVB_BP_MAX];
 	unsigned long addrs[RKPVB_BP_MAX];
-	unsigned int i;
+	unsigned int i, nbps = 0;
+	u64 t0, dt_us, prev_max;
+	bool failed = false, cancelled = false;
 
 	if (READ_ONCE(shutting_down) || !bp_addr || !is_target(task_uid(task)))
 		return;
 
-	mutex_lock(&armed_lock);
-	maybe_reap_dead();
-	if (READ_ONCE(shutting_down) || !pid_alive(task) ||
-	    !is_target(task_uid(task)) || armed_locked(task)) {
-		mutex_unlock(&armed_lock);
-		return;
-	}
-
-	a = kzalloc(sizeof(*a), GFP_KERNEL);
-	if (!a) {
-		mutex_unlock(&armed_lock);
-		return;
-	}
-
 	addrs[0] = bp_addr;
 	addrs[1] = is_duck_uid(task_uid(task)) ? 0 : bp_encode;
 	addrs[2] = is_duck_uid(task_uid(task)) ? 0 : bp_verify;
+
+	a = kzalloc(sizeof(*a), GFP_KERNEL);
+	if (!a)
+		return;
+
+	atomic_inc(&arm_inflight);
+	mutex_lock(&armed_lock);
+	if (READ_ONCE(shutting_down) || !pid_alive(task) ||
+	    !is_target(task_uid(task)) || armed_locked(task)) {
+		mutex_unlock(&armed_lock);
+		atomic_dec(&arm_inflight);
+		kfree(a);
+		return;
+	}
+	get_task_struct(task);
+	a->task = task;
+	a->installing = true;
+	a->cancel = false;
+	a->nbps = 0;
+	list_add(&a->node, &armed_list);
+	hash_add(armed_hash, &a->hash_node, (unsigned long)task);
+	atomic_inc(&armed_now);
+	mutex_unlock(&armed_lock);
+
+	t0 = ktime_get_ns();
 	for (i = 0; i < RKPVB_BP_MAX; i++) {
 		if (!addrs[i])
 			continue;
@@ -1114,28 +1175,57 @@ static void arm_task(struct task_struct *task)
 		if (IS_ERR_OR_NULL(bp)) {            // NULL: kernel built without hw breakpoints
 			dlog("register bp %u on tid=%d failed: %ld\n",
 			     i, task->pid, PTR_ERR(bp));
-			while (a->nbps)
-				unregister_hw_breakpoint(a->bps[--a->nbps]);
-			kfree(a);
-			mutex_unlock(&armed_lock);
-			return;
+			failed = true;
+			break;
 		}
-		a->bps[a->nbps++] = bp;
+		local_bps[nbps++] = bp;
 	}
-	if (!a->nbps) {
-		kfree(a);
+	dt_us = (ktime_get_ns() - t0) >> 10;
+	prev_max = (u64)atomic64_read(&arm_max_us);
+	if (dt_us > prev_max)
+		atomic64_cmpxchg(&arm_max_us, (s64)prev_max, (s64)dt_us);
+
+	if (failed || !nbps) {
+		atomic_inc(&arm_fail);
+		while (nbps)
+			unregister_hw_breakpoint(local_bps[--nbps]);
+		mutex_lock(&armed_lock);
+		list_del(&a->node);
+		hash_del(&a->hash_node);
+		atomic_dec(&armed_now);
 		mutex_unlock(&armed_lock);
+		put_task_struct(task);
+		kfree(a);
+		atomic_dec(&arm_inflight);
 		return;
 	}
-	get_task_struct(task);
-	a->task = task;
 
-	// Registration stays under armed_lock so a scan and task_work cannot both
-	// install the same breakpoint before either records it.
-	list_add(&a->node, &armed_list);
-	hash_add(armed_hash, &a->hash_node, (unsigned long)task);
+	mutex_lock(&armed_lock);
+	if (a->cancel || READ_ONCE(shutting_down)) {
+		list_del(&a->node);
+		hash_del(&a->hash_node);
+		atomic_dec(&armed_now);
+		cancelled = true;
+	} else {
+		for (i = 0; i < nbps; i++)
+			a->bps[i] = local_bps[i];
+		a->nbps = nbps;
+		a->installing = false;
+	}
 	mutex_unlock(&armed_lock);
-	dlog("armed tid=%d\n", task->pid);
+
+	if (cancelled) {
+		while (nbps)
+			unregister_hw_breakpoint(local_bps[--nbps]);
+		put_task_struct(task);
+		kfree(a);
+		atomic_dec(&arm_inflight);
+		return;
+	}
+
+	atomic_inc(&arm_total);
+	atomic_dec(&arm_inflight);
+	dlog("armed tid=%d (%lluus)\n", task->pid, (unsigned long long)dt_us);
 }
 
 // task_work body: a tracked thread self-arms just before returning to user.
@@ -1541,6 +1631,7 @@ static void scan_running(void)
 // longer a target, so they stop taking the exception at all.
 static void disarm_non_targets(void)
 {
+	LIST_HEAD(dead);
 	struct armed *a, *tmp;
 	int n = 0;
 	mutex_lock(&armed_lock);
@@ -1550,13 +1641,21 @@ static void disarm_non_targets(void)
 		keep = is_target(task_uid(a->task));
 		rcu_read_unlock();
 		if (!keep) {
-			arm_free_locked(a);
-			n++;
+			if (a->installing) {
+				a->cancel = true;
+			} else {
+				list_move(&a->node, &dead);
+				hash_del(&a->hash_node);
+				atomic_dec(&armed_now);
+				n++;
+			}
 		}
 	}
 	mutex_unlock(&armed_lock);
-	if (n)
+	if (n) {
+		arm_free_list(&dead);
 		dlog("disarmed %d thread(s) of apps taken off the list\n", n);
+	}
 }
 
 // ---- the apps parameter: root-only, swappable while loaded -----------------
@@ -1644,6 +1743,7 @@ MODULE_PARM_DESC(apps, "apps besides Duck: uid:package,... (root only; writable 
 // ---------------------------------------------------------------------------
 static void rkpvb_teardown(void)
 {
+	LIST_HEAD(dead);
 	struct armed *a, *tmp;
 	int i;
 
@@ -1655,21 +1755,32 @@ static void rkpvb_teardown(void)
 	kp_cc_on = kp_wn_on = false;
 	tp_hooks_off();
 
+	if (reap_work_on) {
+		cancel_delayed_work_sync(&reap_work);
+		reap_work_on = false;
+	}
+
 	// A queued self-arm runs module code when its thread next returns to user
 	// space - normally within microseconds of being queued. Wait for all of
-	// them before the module text can go away.
-	for (i = 0; atomic_read(&pending_tw) > 0 && i < 500; i++)
+	// them and any lock-free arm_task() registrations before freeing.
+	for (i = 0; (atomic_read(&pending_tw) > 0 || atomic_read(&arm_inflight) > 0) && i < 500; i++)
 		msleep(10);
-	if (atomic_read(&pending_tw) > 0)
-		pr_warn(RKPVB_TAG "%d arm request(s) still queued at unload\n",
-			atomic_read(&pending_tw));
+	if (atomic_read(&pending_tw) > 0 || atomic_read(&arm_inflight) > 0)
+		pr_warn(RKPVB_TAG "%d arm request(s) / %d inflight still active at unload\n",
+			atomic_read(&pending_tw), atomic_read(&arm_inflight));
 	synchronize_rcu();
 	msleep(20);                              // let the last arm_tw return
 
 	mutex_lock(&armed_lock);
-	list_for_each_entry_safe(a, tmp, &armed_list, node)
-		arm_free_locked(a);
+	list_for_each_entry_safe(a, tmp, &armed_list, node) {
+		if (!a->installing) {
+			list_move(&a->node, &dead);
+			hash_del(&a->hash_node);
+			atomic_dec(&armed_now);
+		}
+	}
 	mutex_unlock(&armed_lock);
+	arm_free_list(&dead);
 	kfree(mfr_cfg);
 	mfr_cfg = NULL;
 }
@@ -1743,6 +1854,9 @@ static int __init rkpvb_init(void)
 	}
 
 	scan_running();
+	INIT_DELAYED_WORK(&reap_work, reap_work_fn);
+	reap_work_on = true;
+	schedule_delayed_work(&reap_work, 10 * HZ);
 	live = true;
 	mutex_unlock(&cfg_lock);
 
