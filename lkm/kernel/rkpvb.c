@@ -612,6 +612,11 @@ static bool rkpvb_current_eligible(void)
 	return true;
 }
 
+static bool rkpvb_queue_deferred_poke(unsigned long data_addr, const void *data_buf,
+				      unsigned int data_len, unsigned long len_addr,
+				      int len_val, unsigned long cache_addr,
+				      unsigned int cache_len, bool inc_der);
+
 // Rewrite only the current eligible app's parsed extension buffer on a breakpoint hit.
 static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
 {
@@ -667,13 +672,20 @@ static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
 		return;
 
 	hi->result = HIT_WRITE_FAIL;
-	if (poke_user(st.data, kbuf, newlen))
+	if (poke_user(st.data, kbuf, newlen)) {
+		if (rkpvb_queue_deferred_poke(st.data, kbuf, (unsigned int)newlen,
+					      newlen != st.length ? obj : 0, newlen,
+					      0, 0, false))
+			hi->result = newlen != st.length ? HIT_GREEN : HIT_KEY8_HIDDEN;
 		return;
+	}
 	hi->result = newlen != st.length ? HIT_GREEN : HIT_KEY8_HIDDEN;
 	if (newlen != st.length) {               // tell conscrypt the new size
 		int nl = newlen;
-		if (poke_user(obj, &nl, sizeof(nl)))
-			hi->result = HIT_WRITE_FAIL;
+		if (poke_user(obj, &nl, sizeof(nl))) {
+			if (!rkpvb_queue_deferred_poke(0, NULL, 0, obj, nl, 0, 0, false))
+				hi->result = HIT_WRITE_FAIL;
+		}
 	}
 }
 
@@ -828,7 +840,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	unsigned char oid[sizeof(rkpvb_der_rkp_oid)];
 	int count = 0, i, oid_len = 0, newlen;
 	bool did = false, need_detach = false;
-	unsigned long cached_buf = 0, tbs_data = 0, tbs_len = 0, zero = 0;
+	unsigned long cached_buf = 0, tbs_data = 0, tbs_len = 0;
 	unsigned long flags;
 	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen;
 
@@ -882,18 +894,6 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 			newlen = patch_hide_mfr(kbuf, newlen, &did_mfr);
 			if (did_mfr)
 				did = true;
-		}
-		if (did) {
-			if (poke_user(st.data, kbuf, newlen)) {
-				dlog("i2d_X509 EFAULT poke st.data=%lx len=%d tid=%d comm=%s\n",
-				     st.data, newlen, current->pid, current->comm);
-				return;
-			}
-			if (poke_user(os, &newlen, sizeof(newlen))) {
-				dlog("i2d_X509 EFAULT poke os=%lx tid=%d comm=%s\n",
-				     os, current->pid, current->comm);
-				return;
-			}
 		}
 
 		// Extract original cached signed TBS (if still attached).
@@ -956,17 +956,32 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		if (tbs_data && tbs_len > 32 && tbs_len <= RKPVB_DER_TBS_MAX)
 			rkpvb_record_signature(sig_asn1, tbs_data, (unsigned int)tbs_len);
 
-		if (der_mode == 1) {
+		{
+			unsigned long cache_addr = 0;
+			unsigned int cache_len = 0;
 			unsigned long enc_zero[3] = { 0, 0, 0 };
-			if (poke_user(cinf + 0x50, enc_zero, sizeof(enc_zero))) {
-				dlog("i2d_X509 EFAULT poke cinf_enc tid=%d comm=%s\n",
-				     current->pid, current->comm);
+
+			if (der_mode == 1) {
+				cache_addr = cinf + 0x50;
+				cache_len = (unsigned int)sizeof(enc_zero);
+			} else if (cached_buf) {
+				cache_addr = x509 + 0xf0;
+				cache_len = (unsigned int)sizeof(unsigned long);
+			}
+
+			if (did && poke_user(st.data, kbuf, newlen)) {
+				rkpvb_queue_deferred_poke(st.data, kbuf, (unsigned int)newlen,
+							  os, newlen, cache_addr, cache_len, true);
 				return;
 			}
-		} else {
-			if (cached_buf && poke_user(x509 + 0xf0, &zero, sizeof(zero))) {
-				dlog("i2d_X509 EFAULT poke cached_buf tid=%d comm=%s\n",
-				     current->pid, current->comm);
+			if (did && poke_user(os, &newlen, sizeof(newlen))) {
+				rkpvb_queue_deferred_poke(0, NULL, 0,
+							  os, newlen, cache_addr, cache_len, true);
+				return;
+			}
+			if (cache_addr && poke_user(cache_addr, enc_zero, cache_len)) {
+				rkpvb_queue_deferred_poke(0, NULL, 0,
+							  0, 0, cache_addr, cache_len, true);
 				return;
 			}
 		}
@@ -1062,12 +1077,100 @@ static atomic_t armed_now = ATOMIC_INIT(0);
 static atomic_t arm_total = ATOMIC_INIT(0);
 static atomic_t arm_fail = ATOMIC_INIT(0);
 static atomic_t reap_total = ATOMIC_INIT(0);
+static atomic_t poke_cow_ok = ATOMIC_INIT(0);
+static atomic_t poke_cow_fail = ATOMIC_INIT(0);
 static atomic64_t arm_max_us = ATOMIC64_INIT(0);
 static atomic_t arm_inflight = ATOMIC_INIT(0);
 
 // task_works queued by the kprobes and not yet run. Their callback is module
 // code, so exit waits for this to reach zero before the module can go.
 static atomic_t pending_tw = ATOMIC_INIT(0);
+
+// Process-context fallback for writes that hit a COW / clean read-only PTE in
+// atomic breakpoint context (e.g. after fork()). Runs in TWA_RESUME before the
+// thread executes the breakpointed instruction in user space.
+struct rkpvb_deferred_poke {
+	struct callback_head cb;
+	unsigned long data_addr;
+	unsigned int data_len;
+	unsigned long len_addr;
+	int len_val;
+	unsigned long cache_addr;
+	unsigned int cache_len;
+	bool inc_der;
+	unsigned char data_buf[PATCH_MAX];
+};
+
+static void rkpvb_deferred_poke_tw(struct callback_head *head)
+{
+	struct rkpvb_deferred_poke *dp =
+		container_of(head, struct rkpvb_deferred_poke, cb);
+	static const unsigned long zeros[3] = { 0, 0, 0 };
+	bool ok = true;
+
+	if (!(current->flags & PF_EXITING)) {
+		if (dp->data_addr && dp->data_len &&
+		    copy_to_user((void __user *)dp->data_addr, dp->data_buf, dp->data_len))
+			ok = false;
+		if (ok && dp->len_addr &&
+		    copy_to_user((void __user *)dp->len_addr, &dp->len_val, sizeof(dp->len_val)))
+			ok = false;
+		if (ok && dp->cache_addr && dp->cache_len &&
+		    copy_to_user((void __user *)dp->cache_addr, zeros, dp->cache_len))
+			ok = false;
+		if (ok) {
+			atomic_inc(&poke_cow_ok);
+			atomic_inc(&patched_count);
+			if (dp->inc_der)
+				atomic_inc(&rkpvb_der_displayed);
+			dlog("deferred COW poke succeeded pid=%d tid=%d comm=%s der=%d\n",
+			     current->tgid, current->pid, current->comm, dp->inc_der);
+		} else {
+			atomic_inc(&poke_cow_fail);
+			dlog("deferred COW poke FAILED pid=%d tid=%d data=%lx len=%lx cache=%lx\n",
+			     current->tgid, current->pid, dp->data_addr, dp->len_addr, dp->cache_addr);
+		}
+	}
+	kfree(dp);
+	atomic_dec(&pending_tw);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#define RKPVB_TWA TWA_RESUME
+#else
+#define RKPVB_TWA true
+#endif
+
+static bool rkpvb_queue_deferred_poke(unsigned long data_addr, const void *data_buf,
+				      unsigned int data_len, unsigned long len_addr,
+				      int len_val, unsigned long cache_addr,
+				      unsigned int cache_len, bool inc_der)
+{
+	struct rkpvb_deferred_poke *dp;
+
+	if (READ_ONCE(shutting_down) || data_len > PATCH_MAX || cache_len > sizeof(unsigned long) * 3)
+		return false;
+	dp = kzalloc(sizeof(*dp), GFP_ATOMIC);
+	if (!dp)
+		return false;
+	dp->data_addr = data_addr;
+	dp->data_len = data_len;
+	if (data_addr && data_len && data_buf)
+		memcpy(dp->data_buf, data_buf, data_len);
+	dp->len_addr = len_addr;
+	dp->len_val = len_val;
+	dp->cache_addr = cache_addr;
+	dp->cache_len = cache_len;
+	dp->inc_der = inc_der;
+	init_task_work(&dp->cb, rkpvb_deferred_poke_tw);
+	atomic_inc(&pending_tw);
+	if (task_work_add(current, &dp->cb, RKPVB_TWA)) {
+		atomic_dec(&pending_tw);
+		kfree(dp);
+		return false;
+	}
+	return true;
+}
 
 static void arm_free_list(struct list_head *dead)
 {
@@ -1129,11 +1232,12 @@ static void reap_work_fn(struct work_struct *work)
 static int stats_get(char *buf, const struct kernel_param *kp)
 {
 	return scnprintf(buf, PAGE_SIZE,
-			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d\n",
+			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d cow_ok=%d cow_fail=%d\n",
 			 atomic_read(&armed_now), atomic_read(&arm_total),
 			 atomic_read(&arm_fail), (long long)atomic64_read(&arm_max_us),
 			 atomic_read(&reap_total), atomic_read(&rkpvb_der_displayed),
-			 atomic_read(&rkpvb_der_verified));
+			 atomic_read(&rkpvb_der_verified), atomic_read(&poke_cow_ok),
+			 atomic_read(&poke_cow_fail));
 }
 static int stats_set(const char *val, const struct kernel_param *kp)
 {
@@ -1263,13 +1367,7 @@ static void arm_tw(struct callback_head *head)
 	atomic_dec(&pending_tw);                // last touch; exit waits for zero
 }
 
-// task_work_add()'s last argument was a bool before 5.10 and TWA_RESUME since:
-// both mean "run it on the next return to user space".
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-#define RKPVB_TWA TWA_RESUME
-#else
-#define RKPVB_TWA true
-#endif
+// task_work_add()'s last argument uses RKPVB_TWA defined above.
 
 static void queue_arm(struct task_struct *task)
 {
