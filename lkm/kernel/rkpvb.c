@@ -974,7 +974,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		atomic_inc(&patched_count);
 		atomic_inc(&rkpvb_der_displayed);
 		dlog("i2d_X509 mode=%d re-encoded RKP pid=%d tid=%d comm=%s x0=%lx x1=%lx len=%d->%d tbs=%lu\n",
-		     der_mode, current->tgid, current->pid, current->comm, x509, regs->regs[1],
+		     der_mode, current->tgid, current->pid, current->comm, x509, (unsigned long)regs->regs[1],
 		     st.length, newlen, tbs_len);
 		return;
 	}
