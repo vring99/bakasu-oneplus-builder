@@ -133,6 +133,61 @@ static int patch_vb(unsigned char *buf, int len, bool *did_edit)
 	return len;
 }
 
+// Remove RKP provisioning map key 3 (manufacturer text string) in place while
+// keeping required keys (1, 4, 8) and definite-length CBOR structure valid.
+static int patch_hide_mfr(unsigned char *buf, int len, bool *did_edit)
+{
+	u64 pairs, kval, vval, i;
+	int hdr, khdr, vhdr, kmt, vmt, klen, vlen, off;
+	int mfr_start = -1, mfr_end = -1;
+	bool has_k1 = false, has_k4 = false, has_k8 = false;
+
+	*did_edit = false;
+	if (cbor_head(buf, len, &pairs, &hdr) != 5 || hdr != 1 ||
+	    pairs < 2 || pairs >= 24 || pairs > (u64)len)
+		return len;
+	off = hdr;
+	for (i = 0; i < pairs; i++) {
+		int keypos = off;
+		klen = cbor_item_len(buf + off, len - off, 1);
+		if (!klen)
+			return len;
+		kmt = cbor_head(buf + off, len - off, &kval, &khdr);
+		off += klen;
+
+		vlen = cbor_item_len(buf + off, len - off, 1);
+		if (!vlen)
+			return len;
+		vmt = cbor_head(buf + off, len - off, &vval, &vhdr);
+
+		if (kmt == 0) {
+			if (kval == 1 && vmt == 0)
+				has_k1 = true;
+			else if (kval == 4 && vmt == 3)
+				has_k4 = true;
+			else if (kval == 8 && vmt == 3 &&
+				 is_vb_word(buf + off + vhdr, (int)vval))
+				has_k8 = true;
+			else if (kval == 3 && vmt == 3) {
+				mfr_start = keypos;
+				mfr_end = off + vlen;
+			}
+		}
+		off += vlen;
+	}
+	if (off != len || mfr_start < 0 || mfr_end <= mfr_start)
+		return len;
+	if (!(has_k8 || (has_k1 && has_k4)))
+		return len;
+
+	buf[0] = (unsigned char)(0xa0 | (pairs - 1));
+	if (len > mfr_end)
+		memmove(buf + mfr_start, buf + mfr_end, len - mfr_end);
+	*did_edit = true;
+	dlog("rkp map[3] manufacturer hidden (-%d bytes)\n", mfr_end - mfr_start);
+	return len - (mfr_end - mfr_start);
+}
+
 // Change a provisioning map's vb_state from the signed "orange" literal to
 // "green" in place.  This is the DER-display direction: only the exact orange
 // value is accepted so the inverse transform is unambiguous.  Returns the new

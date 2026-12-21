@@ -226,6 +226,10 @@ static bool hide_rkp;
 module_param(hide_rkp, bool, 0600);
 MODULE_PARM_DESC(hide_rkp, "strip RKP provisioning extension (1.3.6.1.4.1.11129.2.1.30) from getEncoded display DER while keeping signed TBS for verify");
 
+static bool hide_mfr;
+module_param(hide_mfr, bool, 0600);
+MODULE_PARM_DESC(hide_mfr, "remove RKP provisioning map key 3 (manufacturer) from getExtensionValue CBOR");
+
 static int debug;               // 1 = chatty dmesg
 module_param(debug, int, 0644);
 MODULE_PARM_DESC(debug, "verbose logging");
@@ -651,6 +655,12 @@ static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
 
 	hi->result = HIT_NO_EDIT;
 	newlen = patch_vb(kbuf, st.length, &did_edit);
+	if (READ_ONCE(hide_mfr)) {
+		bool did_mfr = false;
+		newlen = patch_hide_mfr(kbuf, newlen, &did_mfr);
+		if (did_mfr)
+			did_edit = true;
+	}
 	if (!did_edit)
 		return;
 
