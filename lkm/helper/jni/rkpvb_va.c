@@ -264,65 +264,181 @@ out:
 	return rc;
 }
 
-// Verified Conscrypt library fingerprints for getEncoded()/verify DER hooks.
-// Only libraries whose exact binary hash matches a verified BoringSSL X509
-// layout emit bp_encode/bp_verify; others fall back safely to bp_addr only.
-struct rkpvb_der_target {
-	const char *lib;
-	uint64_t size;
-	uint64_t fnv1a64;
-	unsigned long offset;
-};
-
-static const struct rkpvb_der_target DER_ENCODE_TARGETS[] = {
-	{ "libjavacrypto.so", 0x3f4a0ULL, 0x7a6c53848279c249ULL, 0x258f8UL },
-};
-
-static const struct rkpvb_der_target DER_VERIFY_TARGETS[] = {
-	{ "libcrypto.so", 0x1be188ULL, 0x55555d609782b627ULL, 0xaa128UL },
-};
-
-static int hash_file_fnv1a64(const char *path, uint64_t *out_size, uint64_t *out_hash)
+// Dynamic BoringSSL X509 layout detector (no per-device hashes):
+// Verifies ARM64 instructions in exported libcrypto.so symbols and resolves
+// exported i2d_X509 + EVP_DigestVerify along with the verified der_mode:
+//   der_mode=1: classic cert_info layout (Android 12-16)
+//   der_mode=2: flat CRYPTO_BUFFER layout (Android 17+)
+static int elf_vaddr_to_off(int fd, unsigned long vaddr, off_t *out_off)
 {
-	int fd = open(path, O_RDONLY);
-	unsigned char buf[4096];
-	uint64_t h = 14695981039346656037ULL;
-	uint64_t total = 0;
-	ssize_t n;
+	Elf64_Ehdr eh;
+	Elf64_Phdr ph;
+	unsigned int i;
 
-	if (fd < 0)
+	if (read_at(fd, &eh, sizeof(eh), 0))
 		return -1;
-	while ((n = read(fd, buf, sizeof(buf))) > 0) {
-		ssize_t i;
-		total += (uint64_t)n;
-		for (i = 0; i < n; i++) {
-			h ^= buf[i];
-			h *= 1099511628211ULL;
+	for (i = 0; i < eh.e_phnum; i++) {
+		if (read_at(fd, &ph, sizeof(ph), (off_t)(eh.e_phoff + i * sizeof(ph))))
+			return -1;
+		if (ph.p_type == PT_LOAD && vaddr >= ph.p_vaddr && vaddr < ph.p_vaddr + ph.p_filesz) {
+			*out_off = (off_t)(ph.p_offset + (vaddr - ph.p_vaddr));
+			return 0;
 		}
 	}
-	close(fd);
-	if (n < 0)
-		return -1;
-	*out_size = total;
-	*out_hash = h;
-	return 0;
+	return -1;
 }
 
-static unsigned long resolve_verified_der_bp(int pid, const struct rkpvb_der_target *targets, size_t ntargets)
+static int elf_read_insns(int fd, unsigned long vaddr, uint32_t *buf, size_t n)
 {
-	size_t i;
-	for (i = 0; i < ntargets; i++) {
-		char libpath[384];
-		unsigned long base = find_lib(pid, targets[i].lib, libpath, sizeof(libpath));
-		uint64_t sz = 0, h = 0;
-		if (!base)
-			continue;
-		if (hash_file_fnv1a64(libpath, &sz, &h))
-			continue;
-		if (sz == targets[i].size && h == targets[i].fnv1a64)
-			return base + targets[i].offset;
+	off_t off = 0;
+	if (elf_vaddr_to_off(fd, vaddr, &off))
+		return -1;
+	return read_at(fd, buf, n * sizeof(uint32_t), off);
+}
+
+static unsigned long decode_bl_target(unsigned long pc, uint32_t insn)
+{
+	int32_t imm;
+	if ((insn & 0xFC000000U) != 0x94000000U)
+		return 0;
+	imm = (int32_t)(insn & 0x03FFFFFFU);
+	if (imm & 0x02000000)
+		imm |= (int32_t)0xFC000000U;
+	return (unsigned long)((int64_t)pc + (int64_t)imm * 4);
+}
+
+static int detect_der_layout(const char *libpath, unsigned long base,
+			     int *out_mode, unsigned long *out_encode,
+			     unsigned long *out_verify)
+{
+	unsigned long sym_i2d = 0, sym_ver = 0, sym_ext = 0, sym_sig = 0, sym_cinf = 0;
+	unsigned long mv = 0;
+	uint32_t ext_code[16], sig_code[12], i2d_code[24], sub_code[64], tbs_code[24];
+	int fd, i;
+
+	*out_mode = 0;
+	*out_encode = 0;
+	*out_verify = 0;
+
+	if (elf_symval(libpath, "i2d_X509", &sym_i2d, &mv) ||
+	    elf_symval(libpath, "EVP_DigestVerify", &sym_ver, &mv) ||
+	    elf_symval(libpath, "X509_get_ext", &sym_ext, &mv) ||
+	    elf_symval(libpath, "X509_get0_signature", &sym_sig, &mv))
+		return -1;
+
+	fd = open(libpath, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	if (elf_read_insns(fd, sym_ext, ext_code, 16) ||
+	    elf_read_insns(fd, sym_sig, sig_code, 12)) {
+		close(fd);
+		return -1;
 	}
-	return 0;
+
+	// Mode 1: classic cert_info layout (Android 12-16)
+	// X509_get_ext: ldr xR, [x0, #0] followed by ldr x0, [xR, #0x48]
+	// X509_get0_signature: ldr x?, [x2, #0x10]
+	// X509_CINF_it -> ASN1_AUX.enc_offset == 0x50
+	{
+		int has_ext1 = 0, has_sig1 = 0, has_enc50 = 0;
+		for (i = 0; i + 1 < 12; i++) {
+			uint32_t a = ext_code[i], b = ext_code[i + 1];
+			// ldr xRt, [x0, #0]: 0xF9400000 | Rt
+			if ((a & 0xFFFFFFE0U) == 0xF9400000U) {
+				uint32_t rt = a & 31U;
+				// ldr x0, [xRt, #0x48]: imm12 = 0x48/8 = 9 -> (9<<10)=0x2400
+				if (b == (0xF9402400U | (rt << 5))) {
+					has_ext1 = 1;
+					break;
+				}
+			}
+		}
+		for (i = 0; i < 12; i++) {
+			// ldr x?, [x2, #0x10]: imm12 = 2 -> (2<<10)=0x800, Rn=2 -> (2<<5)=0x40
+			if ((sig_code[i] & 0xFFFFFFE0U) == 0xF9400840U) {
+				has_sig1 = 1;
+				break;
+			}
+		}
+		if (has_ext1 && has_sig1 && !elf_symval(libpath, "X509_CINF_it", &sym_cinf, &mv)) {
+			off_t off = 0;
+			uint64_t funcs_va = 0;
+			uint32_t enc_off = 0;
+			if (!elf_vaddr_to_off(fd, sym_cinf + 24, &off) &&
+			    !read_at(fd, &funcs_va, sizeof(funcs_va), off) &&
+			    funcs_va &&
+			    !elf_vaddr_to_off(fd, (unsigned long)funcs_va + 24, &off) &&
+			    !read_at(fd, &enc_off, sizeof(enc_off), off) &&
+			    enc_off == 0x50U)
+				has_enc50 = 1;
+		}
+		if (has_ext1 && has_sig1 && has_enc50) {
+			close(fd);
+			*out_mode = 1;
+			*out_encode = base + (sym_i2d - mv);
+			*out_verify = base + (sym_ver - mv);
+			return 0;
+		}
+	}
+
+	// Mode 2: flat CRYPTO_BUFFER layout (Android 17+)
+	// X509_get_ext: ldr x?, [x?, #0xc0]
+	// X509_get0_signature: add x?, x2, #0xd8
+	// i2d_X509 -> bl callee -> bl x509_marshal_tbs_cert contains ldr x?, [x1, #0xf0] + cbnz
+	{
+		int has_ext2 = 0, has_sig2 = 0, has_f0 = 0;
+		for (i = 0; i < 16; i++) {
+			// ldr x?, [x?, #0xc0]: imm12 = 0xc0/8 = 24 -> (24<<10)=0x6000
+			if ((ext_code[i] & 0xFFFFFC00U) == 0xF9406000U) {
+				has_ext2 = 1;
+				break;
+			}
+		}
+		for (i = 0; i < 12; i++) {
+			// add x?, x2, #0xd8: (0xd8<<10)=0x36000, Rn=2 -> 0x40
+			if ((sig_code[i] & 0xFFFFFFE0U) == 0x91036040U) {
+				has_sig2 = 1;
+				break;
+			}
+		}
+		if (has_ext2 && has_sig2 && !elf_read_insns(fd, sym_i2d, i2d_code, 24)) {
+			unsigned long sub = 0;
+			for (i = 0; i < 24; i++) {
+				sub = decode_bl_target(sym_i2d + (unsigned long)i * 4, i2d_code[i]);
+				if (sub)
+					break;
+			}
+			if (sub && !elf_read_insns(fd, sub, sub_code, 64)) {
+				int j, k;
+				for (j = 0; j < 64 && !has_f0; j++) {
+					unsigned long tbs_fn = decode_bl_target(sub + (unsigned long)j * 4, sub_code[j]);
+					if (!tbs_fn || elf_read_insns(fd, tbs_fn, tbs_code, 24))
+						continue;
+					for (k = 0; k + 1 < 24; k++) {
+						// ldr xRt, [x1, #0xf0]: imm12 = 0xf0/8 = 30 -> (30<<10)=0x7800, Rn=1 -> 0x20
+						if ((tbs_code[k] & 0xFFFFFFE0U) == 0xF9407820U) {
+							uint32_t rt = tbs_code[k] & 31U;
+							// cbnz xRt, ...
+							if ((tbs_code[k + 1] & 0xFF00001FU) == (0xB5000000U | rt)) {
+								has_f0 = 1;
+								break;
+							}
+						}
+					}
+				}
+			}
+		}
+		if (has_ext2 && has_sig2 && has_f0) {
+			close(fd);
+			*out_mode = 2;
+			*out_encode = base + (sym_i2d - mv);
+			*out_verify = base + (sym_ver - mv);
+			return 0;
+		}
+	}
+
+	close(fd);
+	return -1;
 }
 
 // --has-rkp <xml>: inspect only <Certificate> blocks in a keybox XML and check
@@ -423,14 +539,26 @@ int main(int argc, char **argv)
 	int i;
 
 	const char *elf_only = NULL;
+	const char *probe_lib = NULL;
 	if ((i = kimg_main(argc, argv)) >= 0) return i;
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--sym") && i + 1 < argc) sym = argv[++i];
 		else if (!strcmp(argv[i], "--elf") && i + 1 < argc) elf_only = argv[++i];
+		else if (!strcmp(argv[i], "--probe-lib") && i + 1 < argc) probe_lib = argv[++i];
 		else if (!strcmp(argv[i], "--ko") && i + 1 < argc) return ko_info(argv[++i]);
 		else if (!strcmp(argv[i], "--has-rkp") && i + 1 < argc) return has_rkp_keybox(argv[++i]);
 		else if (!strcmp(argv[i], "--all")) all_mode = 1;
 		else pid = atoi(argv[i]);
+	}
+	if (probe_lib) {
+		int dmode = 0;
+		unsigned long enc_va = 0, ver_va = 0;
+		if (detect_der_layout(probe_lib, 0, &dmode, &enc_va, &ver_va) == 0) {
+			printf("der_mode=%d\nbp_encode=0x%lx\nbp_verify=0x%lx\n", dmode, enc_va, ver_va);
+			return 0;
+		}
+		printf("der_mode=0\n");
+		return 1;
 	}
 	// self-test: resolve a symbol's st_value straight from an ELF file, no /proc
 	if (elf_only) {
@@ -463,12 +591,12 @@ int main(int argc, char **argv)
 	fprintf(stderr, "rkpvb_va: %s @ %s base=0x%lx st_value=0x%lx -> 0x%lx\n",
 		sym, libpath, base, stval, va);
 	if (all_mode) {
-		unsigned long enc_va = resolve_verified_der_bp(pid, DER_ENCODE_TARGETS,
-							       sizeof(DER_ENCODE_TARGETS) / sizeof(DER_ENCODE_TARGETS[0]));
-		unsigned long ver_va = resolve_verified_der_bp(pid, DER_VERIFY_TARGETS,
-							       sizeof(DER_VERIFY_TARGETS) / sizeof(DER_VERIFY_TARGETS[0]));
+		int dmode = 0;
+		unsigned long enc_va = 0, ver_va = 0;
 		printf("bp_addr=0x%lx\n", va);
-		if (enc_va && ver_va) {
+		if (detect_der_layout(libpath, base, &dmode, &enc_va, &ver_va) == 0 &&
+		    dmode > 0 && enc_va && ver_va) {
+			printf("der_mode=%d\n", dmode);
 			printf("bp_encode=0x%lx\n", enc_va);
 			printf("bp_verify=0x%lx\n", ver_va);
 		}

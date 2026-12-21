@@ -28,7 +28,7 @@ static const unsigned char rkpvb_der_rkp_oid[] = {
 };
 
 // Return the number of DER length octets needed for a content length of n.
-static int rkpvb_der_len_bytes(int n)
+static inline int rkpvb_der_len_bytes(int n)
 {
 	if (n < 0x80)
 		return 1;
@@ -42,7 +42,7 @@ static int rkpvb_der_len_bytes(int n)
 }
 
 // Write a canonical DER definite length (short or long form) to p.
-static void rkpvb_der_write_len(unsigned char *p, int n)
+static inline void rkpvb_der_write_len(unsigned char *p, int n)
 {
 	int bytes, i;
 
@@ -61,7 +61,7 @@ static void rkpvb_der_write_len(unsigned char *p, int n)
 // Parse one single-tag-octet definite-length DER TLV at in[0..avail).
 // On success fills tag, the content offset and content length and returns 0.
 // Truncated, indefinite, overlong or high-tag-number encodings return -1.
-static int rkpvb_der_parse(const unsigned char *in, int avail, int *tag,
+static inline int rkpvb_der_parse(const unsigned char *in, int avail, int *tag,
 			   int *coff, int *clen)
 {
 	unsigned int v;
@@ -95,7 +95,7 @@ static int rkpvb_der_parse(const unsigned char *in, int avail, int *tag,
 // selected by mode to every OCTET STRING leaf (only the one RKP map matches).
 // Sets *changed when a leaf was edited. Returns 0 on success, -1 on any
 // malformed/overlong input or when out/scratch cannot hold the result.
-static int rkpvb_der_rewrite_node(const unsigned char *in, int avail, int depth,
+static inline int rkpvb_der_rewrite_node(const unsigned char *in, int avail, int depth,
 				  int mode, int allow, unsigned char *out, int *pos, int cap,
 				  unsigned char *scratch, int scratch_cap,
 				  int *changed)
@@ -196,7 +196,7 @@ static int rkpvb_der_rewrite_node(const unsigned char *in, int avail, int depth,
 // Returns the new length and sets *changed, 0 when this is not the target RKP
 // TBS, or -1 when the input is not a well-formed DER SEQUENCE or buffers are
 // too small.  Nothing is written to out unless the whole walk succeeds.
-static int rkpvb_der_rewrite_tbs(const unsigned char *in, int n, int mode,
+static inline int rkpvb_der_rewrite_tbs(const unsigned char *in, int n, int mode,
 				 unsigned char *out, int cap,
 				 unsigned char *scratch, int scratch_cap,
 				 int *changed)
@@ -215,6 +215,47 @@ static int rkpvb_der_rewrite_tbs(const unsigned char *in, int n, int mode,
 	if (!*changed)
 		return 0;
 	return pos;
+}
+
+// Locate the first RKP extension OCTET STRING value inside a DER TBSCertificate.
+// Returns true when found and populates *val_out and *val_len_out.
+static inline bool rkpvb_der_find_rkp_value(const unsigned char *tbs, int tbs_len,
+					    const unsigned char **val_out,
+					    int *val_len_out)
+{
+	int i, otag, ocoff, oclen, vtag, vcoff, vclen;
+	int oid_total = 2 + (int)sizeof(rkpvb_der_rkp_oid);
+
+	if (!tbs || tbs_len < oid_total + 2)
+		return false;
+	for (i = 0; i <= tbs_len - oid_total - 2; i++) {
+		if (tbs[i] != 0x06 || tbs[i + 1] != (unsigned char)sizeof(rkpvb_der_rkp_oid))
+			continue;
+		if (memcmp(tbs + i + 2, rkpvb_der_rkp_oid, sizeof(rkpvb_der_rkp_oid)))
+			continue;
+		if (rkpvb_der_parse(tbs + i, tbs_len - i, &otag, &ocoff, &oclen) ||
+		    otag != 0x06 || oclen != (int)sizeof(rkpvb_der_rkp_oid))
+			continue;
+		{
+			int next = i + ocoff + oclen;
+			if (next >= tbs_len)
+				continue;
+			// Skip optional BOOLEAN critical field (tag 0x01) if present.
+			if (!rkpvb_der_parse(tbs + next, tbs_len - next, &vtag, &vcoff, &vclen) &&
+			    vtag == 0x01) {
+				next += vcoff + vclen;
+				if (next >= tbs_len)
+					continue;
+			}
+			if (!rkpvb_der_parse(tbs + next, tbs_len - next, &vtag, &vcoff, &vclen) &&
+			    vtag == 0x04) {
+				*val_out = tbs + next + vcoff;
+				*val_len_out = vclen;
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 #endif // RKPVB_DER_H

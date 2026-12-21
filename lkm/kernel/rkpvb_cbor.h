@@ -192,7 +192,7 @@ static inline int patch_hide_mfr(unsigned char *buf, int len, bool *did_edit)
 // "green" in place.  This is the DER-display direction: only the exact orange
 // value is accepted so the inverse transform is unambiguous.  Returns the new
 // (one byte shorter) length, or the input length when did_edit stays false.
-static int patch_vb_orange_green(unsigned char *buf, int len, bool *did_edit)
+static inline int patch_vb_orange_green(unsigned char *buf, int len, bool *did_edit)
 {
 	u64 pairs, kval, vval, i;
 	int hdr, khdr, vhdr, kmt, vmt, klen, vlen, off;
@@ -230,7 +230,7 @@ static int patch_vb_orange_green(unsigned char *buf, int len, bool *did_edit)
 // Write the original signed "green" provisioning map back as "orange" to out
 // (which must have room for len + 1 bytes).  Returns the restored length, or 0
 // when buf is not the matching RKP map.  The input buffer is never modified.
-static int cbor_restore_orange(const unsigned char *buf, int len,
+static inline int cbor_restore_orange(const unsigned char *buf, int len,
 			       unsigned char *out, int cap, bool *did_edit)
 {
 	u64 pairs, kval, vval, i;

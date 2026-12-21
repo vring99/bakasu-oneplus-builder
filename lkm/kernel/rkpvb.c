@@ -205,13 +205,17 @@ MODULE_PARM_DESC(bp_addr, "user VA of i2d_ASN1_OCTET_STRING (from the helper)");
 // like bp_addr and let the module make getEncoded() see "green" while BoringSSL
 // still hashes the signed "orange" TBS.  Zero keeps the old parsed-view-only
 // behaviour for callers that do not pass them.
-static unsigned long bp_encode;  // VA of NativeCrypto_i2d_X509 in libjavacrypto.so
+static unsigned long bp_encode;  // VA of i2d_X509 in libcrypto.so
 module_param(bp_encode, ulong, 0444);
-MODULE_PARM_DESC(bp_encode, "user VA of NativeCrypto_i2d_X509 entry (from the helper)");
+MODULE_PARM_DESC(bp_encode, "user VA of i2d_X509 entry (from the helper)");
 
-static unsigned long bp_verify;  // VA of x509_verify_signature in libcrypto.so
+static unsigned long bp_verify;  // VA of EVP_DigestVerify in libcrypto.so
 module_param(bp_verify, ulong, 0444);
-MODULE_PARM_DESC(bp_verify, "user VA of x509_verify_signature entry (from the helper)");
+MODULE_PARM_DESC(bp_verify, "user VA of EVP_DigestVerify entry (from the helper)");
+
+static int der_mode;             // 0=off, 1=classic cert_info (A12-16), 2=flat CRYPTO_BUFFER (A17+)
+module_param(der_mode, int, 0444);
+MODULE_PARM_DESC(der_mode, "BoringSSL X509 struct layout mode for i2d_X509/EVP_DigestVerify");
 
 static int duck_uid = -1;       // Duck's full uid; appid = duck_uid % RKPVB_AID_USER_OFFSET
 module_param(duck_uid, int, 0444);
@@ -222,13 +226,9 @@ static bool all_apps;
 module_param(all_apps, bool, 0444);
 MODULE_PARM_DESC(all_apps, "cover all app, SDK sandbox and isolated UIDs across Android users");
 
-static bool hide_rkp;
-module_param(hide_rkp, bool, 0600);
-MODULE_PARM_DESC(hide_rkp, "strip RKP provisioning extension (1.3.6.1.4.1.11129.2.1.30) from getEncoded display DER while keeping signed TBS for verify");
-
 static bool hide_mfr;
 module_param(hide_mfr, bool, 0600);
-MODULE_PARM_DESC(hide_mfr, "remove RKP provisioning map key 3 (manufacturer) from getExtensionValue CBOR");
+MODULE_PARM_DESC(hide_mfr, "remove RKP provisioning map key 3 (manufacturer) from RKP CBOR");
 
 static int debug;               // 1 = chatty dmesg
 module_param(debug, int, 0644);
@@ -704,29 +704,24 @@ static struct rkpvb_sig_slot rkpvb_sig_slots[RKPVB_SIG_SLOTS];
 static unsigned int rkpvb_sig_next;
 static DEFINE_SPINLOCK(rkpvb_sig_lock);
 static unsigned char rkpvb_der_in[RKPVB_DER_TBS_MAX];
-static unsigned char rkpvb_der_out[RKPVB_DER_TBS_MAX + 64];
-static unsigned char rkpvb_der_cbor[RKPVB_DER_CBOR_MAX];
 static DEFINE_SPINLOCK(rkpvb_der_lock);
 static atomic_t rkpvb_der_displayed = ATOMIC_INIT(0);
 static atomic_t rkpvb_der_verified = ATOMIC_INIT(0);
 
-// Read an ASN1_STRING through the tagged-pointer-safe user accessors and return
-// a 64-bit fingerprint of its bytes.  Used only for certificate signatures.
-static int rkpvb_signature_fp(unsigned long asn1, u64 *fp, unsigned int *lenp)
+// Compute a 64-bit FNV-1a fingerprint of a user-space byte span.
+static int rkpvb_bytes_fp(unsigned long udata, unsigned int len, u64 *fp)
 {
-	struct asn1_string_peek st;
 	unsigned char chunk[128];
 	u64 h = 14695981039346656037ULL;
-	int off = 0, n, i;
+	unsigned int off = 0, n, i;
 
-	if (peek_user(&st, asn1, sizeof(st)) || st.length <= 0 ||
-	    st.length > 1024 || !st.data)
+	if (!udata || len == 0 || len > 1024)
 		return -1;
-	while (off < st.length) {
-		n = st.length - off;
-		if (n > (int)sizeof(chunk))
-			n = (int)sizeof(chunk);
-		if (peek_user(chunk, st.data + off, n))
+	while (off < len) {
+		n = len - off;
+		if (n > (unsigned int)sizeof(chunk))
+			n = (unsigned int)sizeof(chunk);
+		if (peek_user(chunk, udata + off, n))
 			return -1;
 		for (i = 0; i < n; i++) {
 			h ^= chunk[i];
@@ -734,9 +729,23 @@ static int rkpvb_signature_fp(unsigned long asn1, u64 *fp, unsigned int *lenp)
 		}
 		off += n;
 	}
-	h ^= (u64)(unsigned int)st.length;
+	h ^= (u64)len;
 	h *= 1099511628211ULL;
 	*fp = h;
+	return 0;
+}
+
+// Read an ASN1_STRING through the tagged-pointer-safe user accessors and return
+// a 64-bit fingerprint of its bytes.  Used only for certificate signatures.
+static int rkpvb_signature_fp(unsigned long asn1, u64 *fp, unsigned int *lenp)
+{
+	struct asn1_string_peek st;
+
+	if (peek_user(&st, asn1, sizeof(st)) || st.length <= 0 ||
+	    st.length > 1024 || !st.data)
+		return -1;
+	if (rkpvb_bytes_fp(st.data, (unsigned int)st.length, fp))
+		return -1;
 	*lenp = (unsigned int)st.length;
 	return 0;
 }
@@ -798,35 +807,47 @@ static bool rkpvb_signature_recorded(u64 fp, unsigned int len,
 	return found;
 }
 
-// NativeCrypto_i2d_X509 entry: x2 is the X509*.  Find the RKP extension in its
-// extension stack and turn its parsed OCTET STRING from orange to green before
-// BoringSSL measures and serialises the certificate.  The signature is recorded
-// first so the later verification of the reparsed green certificate can find
-// its original signed TBS again.
+// i2d_X509 entry: x0 is X509*. Supports both classic cert_info layout (der_mode=1,
+// Android 12-16) and flat CRYPTO_BUFFER layout (der_mode=2, Android 17+).
+// Edits CBOR fields in place (vb_state -> green + optional map[3] removal) without
+// stripping the RKP extension, records the original signed TBS for EVP_DigestVerify,
+// and detaches the cached TBS so BoringSSL re-marshals consistent DER lengths.
 static void rkpvb_encode_hit(struct pt_regs *regs)
 {
-	unsigned long x509 = regs->regs[2];
-	unsigned long exts = 0, items = 0, ext, obj, oid_data = 0, os = 0;
+	unsigned long x509 = regs->regs[0];
+	unsigned long cinf = 0, sig_asn1 = 0, exts = 0, items = 0, ext, obj, oid_data = 0, os = 0;
 	struct asn1_string_peek st;
 	unsigned char kbuf[PATCH_MAX];
 	unsigned char oid[sizeof(rkpvb_der_rkp_oid)];
 	int count = 0, i, oid_len = 0, newlen;
-	bool did;
-	unsigned long cached_tbs, tbs_data = 0, tbs_len = 0, zero = 0;
+	bool did = false, need_detach = false;
+	unsigned long cached_buf = 0, tbs_data = 0, tbs_len = 0, zero = 0;
+	int enc_mod = 0, one32 = 1;
 	unsigned long flags;
-	unsigned long moved_ext;
-	unsigned long new_count;
-	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen, j;
-	bool strip_ext = READ_ONCE(hide_rkp);
+	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen;
 
-	if (!x509 || is_duck_current() || !rkpvb_current_eligible())
+	if (!x509 || (der_mode != 1 && der_mode != 2) ||
+	    is_duck_current() || !rkpvb_current_eligible())
 		return;
-	if (peek_user(&exts, x509 + 0xc0, sizeof(exts)) || !exts)
-		return;
+
+	if (der_mode == 1) {
+		if (peek_user(&cinf, x509 + 0x00, sizeof(cinf)) || !cinf)
+			return;
+		if (peek_user(&sig_asn1, x509 + 0x10, sizeof(sig_asn1)) || !sig_asn1)
+			return;
+		if (peek_user(&exts, cinf + 0x48, sizeof(exts)) || !exts)
+			return;
+	} else {
+		if (peek_user(&exts, x509 + 0xc0, sizeof(exts)) || !exts)
+			return;
+		sig_asn1 = x509 + 0xd8;
+	}
+
 	if (peek_user(&count, exts, sizeof(count)) || count <= 0 || count > 128)
 		return;
 	if (peek_user(&items, exts + 8, sizeof(items)) || !items)
 		return;
+
 	for (i = 0; i < count; i++) {
 		if (peek_user(&ext, items + (unsigned long)i * 8, sizeof(ext)) || !ext)
 			continue;
@@ -840,154 +861,133 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		if (peek_user(oid, oid_data, sizeof(oid)) ||
 		    memcmp(oid, rkpvb_der_rkp_oid, sizeof(oid)))
 			continue;
-		if (strip_ext) {
-			for (j = i; j + 1 < count; j++) {
-				if (peek_user(&moved_ext, items + (unsigned long)(j + 1) * 8,
-					      sizeof(moved_ext)))
-					return;
-				if (poke_user(items + (unsigned long)j * 8, &moved_ext,
-					      sizeof(moved_ext)))
-					return;
-			}
-			if (poke_user(items + (unsigned long)(count - 1) * 8, &zero, sizeof(zero)))
-				return;
-			new_count = (unsigned long)(count - 1);
-			if (poke_user(exts, &new_count, sizeof(new_count)))
-				return;
-		} else {
-			if (peek_user(&os, ext + 0x10, sizeof(os)) || !os)
-				continue;
-			if (peek_user(&st, os, sizeof(st)) || st.length <= 0 ||
-			    st.length > PATCH_MAX || !st.data)
-				continue;
-			if (peek_user(kbuf, st.data, st.length))
-				continue;
-			did = false;
-			newlen = patch_vb_orange_green(kbuf, st.length, &did);
-			if (!did)
-				continue;
+		if (peek_user(&os, ext + 0x10, sizeof(os)) || !os)
+			continue;
+		if (peek_user(&st, os, sizeof(st)) || st.length <= 0 ||
+		    st.length > PATCH_MAX || !st.data)
+			continue;
+		if (peek_user(kbuf, st.data, st.length))
+			continue;
+
+		did = false;
+		newlen = patch_vb(kbuf, st.length, &did);
+		if (READ_ONCE(hide_mfr)) {
+			bool did_mfr = false;
+			newlen = patch_hide_mfr(kbuf, newlen, &did_mfr);
+			if (did_mfr)
+				did = true;
+		}
+		if (did) {
 			if (poke_user(st.data, kbuf, newlen))
 				return;
 			if (poke_user(os, &newlen, sizeof(newlen)))
 				return;
 		}
-		// BoringSSL keeps the original signed certificate DER in a
-		// CRYPTO_BUFFER at X509+0xf0.  x509_marshal_tbs_cert() (used by
-		// getEncoded and by X509_verify) extracts its first TBS element from
-		// that buffer when it is present, which would ignore the field edit
-		// above.  Detach the cache so the next marshal rebuilds TBS from the
-		// edited fields and recalculates all DER lengths.  The old buffer
-		// is intentionally not freed here: the handler cannot call user-space
-		// CRYPTO_BUFFER_free().
-		if (!peek_user(&cached_tbs, x509 + 0xf0, sizeof(cached_tbs)) &&
-		    cached_tbs) {
-			if (!peek_user(&tbs_data, cached_tbs + 8, sizeof(tbs_data)) &&
-			    !peek_user(&tbs_len, cached_tbs + 0x10, sizeof(tbs_len)) &&
-			    (tbs_len > 0 && tbs_len <= RKPVB_DER_TBS_MAX)) {
-				// The CRYPTO_BUFFER is the whole certificate DER; keep
-				// the pointer and length of its first child (the signed
-				// TBSCertificate), not the whole certificate.
-				spin_lock_irqsave(&rkpvb_der_lock, flags);
-				if (!peek_user(rkpvb_der_in, tbs_data, tbs_len) &&
-				    !rkpvb_der_parse(rkpvb_der_in, (int)tbs_len,
-						     &c_tag, &c_coff, &c_clen) &&
-				    c_tag == 0x30 && c_clen > 0 &&
-				    c_coff + c_clen == (int)tbs_len &&
-				    !rkpvb_der_parse(rkpvb_der_in + c_coff, c_clen,
-						     &t_tag, &t_coff, &t_clen) &&
-				    t_tag == 0x30 && t_coff + t_clen <= c_clen) {
-					tbs_data += c_coff;
-					tbs_len = (unsigned long)t_coff + t_clen;
-					dlog("saved original TBS %lu bytes for verify\n",
-					     tbs_len);
-				} else {
-					tbs_data = 0;
-					tbs_len = 0;
-				}
-				spin_unlock_irqrestore(&rkpvb_der_lock, flags);
+
+		// Extract original cached signed TBS (if still attached).
+		tbs_data = 0;
+		tbs_len = 0;
+		if (der_mode == 1) {
+			unsigned long enc_ptr = 0, enc_len = 0;
+			if (!peek_user(&enc_mod, cinf + 0x60, sizeof(enc_mod)) &&
+			    enc_mod == 0 &&
+			    !peek_user(&enc_ptr, cinf + 0x50, sizeof(enc_ptr)) &&
+			    !peek_user(&enc_len, cinf + 0x58, sizeof(enc_len)) &&
+			    enc_ptr && enc_len > 32 && enc_len <= RKPVB_DER_TBS_MAX) {
+				tbs_data = enc_ptr;
+				tbs_len = enc_len;
 			}
-			if (poke_user(x509 + 0xf0, &zero, sizeof(zero)))
-				return;
-			dlog("dropped cached TBS pointer at X509+0xf0\n");
+		} else {
+			if (!peek_user(&cached_buf, x509 + 0xf0, sizeof(cached_buf)) &&
+			    cached_buf) {
+				unsigned long buf_data = 0, buf_len = 0;
+				if (!peek_user(&buf_data, cached_buf + 8, sizeof(buf_data)) &&
+				    !peek_user(&buf_len, cached_buf + 0x10, sizeof(buf_len)) &&
+				    buf_data && buf_len > 32 && buf_len <= RKPVB_DER_TBS_MAX) {
+					spin_lock_irqsave(&rkpvb_der_lock, flags);
+					if (!peek_user(rkpvb_der_in, buf_data, buf_len) &&
+					    !rkpvb_der_parse(rkpvb_der_in, (int)buf_len,
+							     &c_tag, &c_coff, &c_clen) &&
+					    c_tag == 0x30 && c_clen > 0 &&
+					    c_coff + c_clen == (int)buf_len &&
+					    !rkpvb_der_parse(rkpvb_der_in + c_coff, c_clen,
+							     &t_tag, &t_coff, &t_clen) &&
+					    t_tag == 0x30 && t_coff + t_clen <= c_clen) {
+						tbs_data = buf_data + c_coff;
+						tbs_len = (unsigned long)(t_coff + t_clen);
+					}
+					spin_unlock_irqrestore(&rkpvb_der_lock, flags);
+				}
+			}
 		}
-		rkpvb_record_signature(x509 + 0xd8, tbs_data, (unsigned int)tbs_len);
+
+		// Handle getExtensionValue()-before-getEncoded(): ext->value was already
+		// edited by bp_addr, while cached TBS still holds the original bytes.
+		need_detach = did;
+		if (!need_detach && tbs_data && tbs_len > 32 && tbs_len <= RKPVB_DER_TBS_MAX) {
+			const unsigned char *orig_val = NULL;
+			int orig_vlen = 0;
+			spin_lock_irqsave(&rkpvb_der_lock, flags);
+			if (!peek_user(rkpvb_der_in, tbs_data, tbs_len) &&
+			    rkpvb_der_find_rkp_value(rkpvb_der_in, (int)tbs_len,
+						     &orig_val, &orig_vlen)) {
+				if (orig_vlen != newlen || memcmp(orig_val, kbuf, newlen) != 0)
+					need_detach = true;
+			}
+			spin_unlock_irqrestore(&rkpvb_der_lock, flags);
+		}
+		if (!need_detach)
+			return;
+
+		if (tbs_data && tbs_len > 32 && tbs_len <= RKPVB_DER_TBS_MAX)
+			rkpvb_record_signature(sig_asn1, tbs_data, (unsigned int)tbs_len);
+
+		if (der_mode == 1) {
+			if (poke_user(cinf + 0x50, &zero, sizeof(zero)))
+				return;
+			if (poke_user(cinf + 0x58, &zero, sizeof(zero)))
+				return;
+			if (poke_user(cinf + 0x60, &one32, sizeof(one32)))
+				return;
+		} else {
+			if (cached_buf && poke_user(x509 + 0xf0, &zero, sizeof(zero)))
+				return;
+		}
+
 		atomic_inc(&patched_count);
 		atomic_inc(&rkpvb_der_displayed);
-		if (strip_ext)
-			dlog("getEncoded stripped RKP extension pid=%d exts=%d->%d\n",
-			     current->tgid, count, count - 1);
-		else
-			dlog("getEncoded display RKP green pid=%d len=%d->%d\n",
-			     current->tgid, st.length, newlen);
+		dlog("i2d_X509 mode=%d re-encoded RKP pid=%d len=%d->%d tbs=%lu\n",
+		     der_mode, current->tgid, st.length, newlen, tbs_len);
 		return;
 	}
 }
 
-// x509_verify_signature entry: x1 is the signature ASN1_STRING, x2/x3 the TBS
-// span and x4 the issuer key.  For a signature recorded by the display path,
-// use the detached original CRYPTO_BUFFER (the exact signed orange TBS) instead
-// of the shorter green TBS BoringSSL just rebuilt.  The buffer was intentionally
-// leaked from its X509 cache so it stays valid for this verification; both the
-// certificate and its verifier live in the same mm/tgid.  The digest is still
-// checked against the original issuer signature; no return value is forged.
-// The CBB rewrite below remains only as a fallback for a record without the
-// detached buffer.
+// EVP_DigestVerify entry: x1=sig, x2=sig_len, x3=tbs, x4=tbs_len.
+// Works uniformly across Android 12-17 without modifying any userspace X509 struct.
 static void rkpvb_verify_hit(struct pt_regs *regs)
 {
-	unsigned long sig = regs->regs[1], tbs = regs->regs[2], cap, ulen;
+	unsigned long sig = regs->regs[1], sig_len = regs->regs[2];
+	unsigned long tbs = regs->regs[3], ulen = regs->regs[4];
 	unsigned long rec_tbs = 0;
 	unsigned int rec_len = 0;
 	u64 fp;
-	unsigned int slen;
-	unsigned long flags;
-	int len, outlen, changed;
+	unsigned char first_byte = 0;
 
-	if (!sig || !tbs || is_duck_current() || !rkpvb_current_eligible())
+	if (!sig || !tbs || !der_mode || is_duck_current() || !rkpvb_current_eligible())
 		return;
-	ulen = regs->regs[3];
-	if (ulen < 32 || ulen > RKPVB_DER_TBS_MAX)
+	if (sig_len == 0 || sig_len > 1024 || ulen < 32 || ulen > RKPVB_DER_TBS_MAX)
 		return;
-	len = (int)ulen;
-	if (rkpvb_signature_fp(sig, &fp, &slen) ||
-	    !rkpvb_signature_recorded(fp, slen, &rec_tbs, &rec_len))
+	if (rkpvb_bytes_fp(sig, (unsigned int)sig_len, &fp) ||
+	    !rkpvb_signature_recorded(fp, (unsigned int)sig_len, &rec_tbs, &rec_len))
 		return;
-	if (rec_tbs && rec_len > 32 && rec_len <= RKPVB_DER_TBS_MAX) {
-		// Validate the leaked pointer is still readable before handing it
-		// to userspace; the first byte must still be a DER SEQUENCE.
-		if (!peek_user(rkpvb_der_in, rec_tbs, rec_len) &&
-		    rkpvb_der_in[0] == 0x30) {
-			regs->regs[2] = rec_tbs;
-			regs->regs[3] = rec_len;
-			atomic_inc(&rkpvb_der_verified);
-			dlog("verify swapped to signed TBS pid=%d %lu->%u\n",
-			     current->tgid, ulen, rec_len);
-			return;
-		}
+	if (rec_tbs && rec_len > 32 && rec_len <= RKPVB_DER_TBS_MAX &&
+	    !peek_user(&first_byte, rec_tbs, 1) && first_byte == 0x30) {
+		regs->regs[3] = rec_tbs;
+		regs->regs[4] = rec_len;
+		atomic_inc(&rkpvb_der_verified);
+		dlog("EVP_DigestVerify swapped signed TBS pid=%d %lu->%u\n",
+		     current->tgid, ulen, rec_len);
 	}
-	if (peek_user(&cap, tbs - 8, sizeof(cap)))
-		return;
-	if (cap < (unsigned long)len + 1 || cap > 65536) {
-		dlog("verify skip: TBS capacity %lu too small for %d+1\n", cap, len);
-		return;
-	}
-	spin_lock_irqsave(&rkpvb_der_lock, flags);
-	if (!peek_user(rkpvb_der_in, tbs, len)) {
-		outlen = rkpvb_der_rewrite_tbs(rkpvb_der_in, len, RKPVB_DER_TO_ORANGE,
-					       rkpvb_der_out, (int)sizeof(rkpvb_der_out),
-					       rkpvb_der_cbor, (int)sizeof(rkpvb_der_cbor),
-					       &changed);
-		if (outlen > 0 && changed && outlen <= (int)cap &&
-		    !poke_user(tbs, rkpvb_der_out, outlen)) {
-			regs->regs[3] = (u64)outlen;
-			atomic_inc(&rkpvb_der_verified);
-			dlog("verify restored signed TBS pid=%d %d->%d\n",
-			     current->tgid, len, outlen);
-		} else if (debug) {
-			dlog("verify restore failed pid=%d len=%d rc=%d\n",
-			     current->tgid, len, outlen);
-		}
-	}
-	spin_unlock_irqrestore(&rkpvb_der_lock, flags);
 }
 
 static void rkpvb_bp_handler(struct perf_event *bp,
@@ -1746,8 +1746,8 @@ static int __init rkpvb_init(void)
 	live = true;
 	mutex_unlock(&cfg_lock);
 
-	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx all_apps=%d duck_uid=%d apps=%d mfr=%s hooks=%s\n",
-		bp_addr, bp_encode, bp_verify, all_apps, duck_uid, apps_n, mfr_cfg ? "on" : "off", hooks);
+	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx der_mode=%d all_apps=%d duck_uid=%d apps=%d mfr=%s hooks=%s\n",
+		bp_addr, bp_encode, bp_verify, der_mode, all_apps, duck_uid, apps_n, mfr_cfg ? "on" : "off", hooks);
 	return 0;
 }
 
