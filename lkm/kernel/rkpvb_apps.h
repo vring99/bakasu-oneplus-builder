@@ -16,7 +16,7 @@
 #ifndef RKPVB_APPS_H
 #define RKPVB_APPS_H
 
-#define RKPVB_MAX_APPS 32
+#define RKPVB_MAX_APPS 256
 #define RKPVB_PKG_MAX 128               // package name, NUL included
 #define RKPVB_AID_APP_START 10000       // android app uids: appid = uid % 100000
 #define RKPVB_AID_APP_END 19999

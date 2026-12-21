@@ -1,4 +1,4 @@
-name: Build RKPVB Android 16 6.12 DER dual-path
+name: Build RKPVB All 8 GKI KMIs + Helpers
 
 on:
   push:
@@ -11,47 +11,120 @@ permissions:
   contents: read
 
 jobs:
-  android16_6_12:
+  host-tests:
+    name: Host tests
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify all-app UID policy
+      - name: Run C host tests (all_apps, DER, hide_mfr, rkpvb_va --has-rkp)
         run: |
           set -eux
           cc -std=c11 -Wall -Wextra -Werror tests/rkpvb_all_apps.c -o /tmp/rkpvb_all_apps
           /tmp/rkpvb_all_apps
           cc -fno-builtin -std=c11 -Wall -Wextra -Werror tests/rkpvb_der_test.c -o /tmp/rkpvb_der_test
           /tmp/rkpvb_der_test
+          cc -std=c11 -Wall -Wextra -Werror lkm/helper/jni/rkpvb_va.c lkm/helper/jni/rkpvb_kimg.c -o /tmp/rkpvb_va_host
+          python3 - <<'PY'
+          import base64, subprocess, tempfile, pathlib
+          oid = bytes.fromhex("060a2b06010401d67902011e")
+          rkp_b64 = base64.b64encode(b"\x30\x20" + oid + b"\x04\x04test").decode()
+          plain_b64 = base64.b64encode(b"\x30\x10\x06\x03\x55\x04\x03\x0c\x03TEE").decode()
+          with tempfile.TemporaryDirectory() as d:
+              p1 = pathlib.Path(d) / "rkp.xml"
+              p2 = pathlib.Path(d) / "plain.xml"
+              p1.write_text(f"<Keybox><Certificate>-----BEGIN CERTIFICATE-----\n{rkp_b64}\n-----END CERTIFICATE-----</Certificate></Keybox>\n")
+              p2.write_text(f"<Keybox><Certificate>-----BEGIN CERTIFICATE-----\n{plain_b64}\n-----END CERTIFICATE-----</Certificate></Keybox>\n")
+              r1 = subprocess.run(["/tmp/rkpvb_va_host", "--has-rkp", str(p1)], capture_output=True, text=True)
+              r2 = subprocess.run(["/tmp/rkpvb_va_host", "--has-rkp", str(p2)], capture_output=True, text=True)
+              assert r1.returncode == 0 and "RKP_KEYBOX=1" in r1.stdout, (r1.returncode, r1.stdout, r1.stderr)
+              assert r2.returncode == 1 and "RKP_KEYBOX=0" in r2.stdout, (r2.returncode, r2.stdout, r2.stderr)
+          print("rkpvb_va --has-rkp host test PASS")
+          PY
 
-      - name: Build Android 16 Linux 6.12 object
+  helper:
+    name: Helper arm64-v8a (rkpvb_va + rkpvb_jstr)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build static arm64-v8a helpers with Android NDK
         run: |
           set -eux
-          IMG='ghcr.io/ylarod/ddk-min:android16-6.12-20260828'
+          NDK_BIN=""
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "${ANDROID_NDK_HOME}/ndk-build" ]; then
+            NDK_BIN="${ANDROID_NDK_HOME}/ndk-build"
+          elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -x "${ANDROID_NDK_LATEST_HOME}/ndk-build" ]; then
+            NDK_BIN="${ANDROID_NDK_LATEST_HOME}/ndk-build"
+          else
+            NDK_BIN="$(find /usr/local/lib/android/sdk/ndk -maxdepth 2 -name ndk-build -type f 2>/dev/null | sort -V | tail -n1)"
+          fi
+          [ -n "$NDK_BIN" ] || { echo "Android NDK ndk-build not found" >&2; exit 1; }
+          echo "Using NDK: $NDK_BIN"
+          "$NDK_BIN" -C lkm/helper NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk APP_ABI=arm64-v8a -j"$(nproc)"
+          mkdir -p out/helper/arm64-v8a
+          cp lkm/helper/libs/arm64-v8a/rkpvb_va out/helper/arm64-v8a/rkpvb_va
+          cp lkm/helper/libs/arm64-v8a/rkpvb_jstr out/helper/arm64-v8a/rkpvb_jstr
+          chmod 755 out/helper/arm64-v8a/rkpvb_va out/helper/arm64-v8a/rkpvb_jstr
+          file out/helper/arm64-v8a/rkpvb_va out/helper/arm64-v8a/rkpvb_jstr
+          sha256sum out/helper/arm64-v8a/rkpvb_va out/helper/arm64-v8a/rkpvb_jstr | tee out/helper/SHA256SUMS
+
+      - name: Upload helper binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rkpvb-helper-arm64-v8a
+          path: out/helper/**
+          if-no-files-found: error
+
+  lkm:
+    name: LKM ${{ matrix.kmi }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    env:
+      DDK_TAG: "20260828"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build rkpvb.ko in ${{ matrix.kmi }} container
+        run: |
+          set -eux
+          IMG="ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-${DDK_TAG}"
           docker pull "$IMG"
           IMAGE_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMG")"
           docker run --rm --privileged -v "$PWD/lkm/kernel:/src" -w /src "$IMG" \
             sh -lc 'make clean >/dev/null 2>&1 || true; CONFIG_KSU=m CC=clang make -j"$(nproc)"; llvm-strip -d rkpvb.ko; llvm-readelf -h rkpvb.ko; llvm-readelf -p .modinfo rkpvb.ko'
           test -s lkm/kernel/rkpvb.ko
           file lkm/kernel/rkpvb.ko
-          grep -aF 'parm=all_apps:' lkm/kernel/rkpvb.ko
-          grep -aF 'parm=bp_encode:' lkm/kernel/rkpvb.ko
-          grep -aF 'parm=bp_verify:' lkm/kernel/rkpvb.ko
-          grep -aF 'parm=mfr:' lkm/kernel/rkpvb.ko
-          grep -aF 'parm=hide_rkp:' lkm/kernel/rkpvb.ko
+          for p in 'parm=all_apps:' 'parm=apps:' 'parm=bp_encode:' 'parm=bp_verify:' 'parm=mfr:' 'parm=hide_rkp:' 'parm=hide_mfr:'; do
+            grep -aF "$p" lkm/kernel/rkpvb.ko
+          done
+          mkdir -p out/ko
+          cp lkm/kernel/rkpvb.ko "out/ko/${{ matrix.kmi }}.ko"
           {
+            printf 'kmi=%s\n' "${{ matrix.kmi }}"
             printf 'image=%s\n' "$IMAGE_DIGEST"
             sha256sum lkm/kernel/Kbuild lkm/kernel/Makefile lkm/kernel/rkpvb.c lkm/kernel/rkpvb_apps.h lkm/kernel/rkpvb_cbor.h lkm/kernel/rkpvb_der.h lkm/kernel/rkpvb_mfr.h
-            sha256sum lkm/kernel/rkpvb.ko
-            file lkm/kernel/rkpvb.ko
-          } | tee build-metadata.txt
+            sha256sum "out/ko/${{ matrix.kmi }}.ko"
+            file "out/ko/${{ matrix.kmi }}.ko"
+          } | tee "out/ko/${{ matrix.kmi }}.metadata.txt"
 
-      - name: Upload Android 16 Linux 6.12 object
+      - name: Upload ${{ matrix.kmi }} object
         uses: actions/upload-artifact@v4
         with:
-          name: rkpvb-all-apps-android16-6.12
-          path: |
-            lkm/kernel/rkpvb.ko
-            build-metadata.txt
+          name: ko-${{ matrix.kmi }}
+          path: out/ko/**
           if-no-files-found: error

@@ -331,7 +331,7 @@ static bool is_target(kuid_t uid)
 //  slot. (The first build had 8 slots that were never freed, so after about
 //  two Duck launches new Duck processes went untracked and the patch silently
 //  stopped working.)
-#define MAX_TRACKED 32
+#define MAX_TRACKED 64
 static struct {
 	pid_t tgid;
 	char state;
@@ -1565,17 +1565,25 @@ static void disarm_non_targets(void)
 static DEFINE_MUTEX(cfg_lock);
 static bool live;                        // init done: writes arm and disarm
 
-// Replace the legacy selected-app list without narrowing all-app coverage.
+// Replace (or with leading '+', append to) the selected-app list without narrowing all-app coverage.
 static int apps_set(const char *val, const struct kernel_param *kp)
 {
 	struct vb_app *tab;
 	unsigned long flags;
-	int n;
+	bool append = false;
+	const char *p = val;
+	int n, i, j;
 
+	while (*p == ' ' || *p == '\t' || *p == '\n')
+		p++;
+	if (*p == '+') {
+		append = true;
+		p++;
+	}
 	tab = kcalloc(RKPVB_MAX_APPS, sizeof(*tab), GFP_KERNEL);
 	if (!tab)
 		return -ENOMEM;
-	n = rkpvb_parse_apps(val, tab, RKPVB_MAX_APPS);
+	n = rkpvb_parse_apps(p, tab, RKPVB_MAX_APPS);
 	if (n < 0) {
 		kfree(tab);
 		pr_err(RKPVB_TAG "apps: not uid:package,... - list unchanged\n");
@@ -1583,8 +1591,23 @@ static int apps_set(const char *val, const struct kernel_param *kp)
 	}
 	mutex_lock(&cfg_lock);
 	spin_lock_irqsave(&targets_lock, flags);
-	memcpy(apps_tab, tab, sizeof(apps_tab));
-	apps_n = n;
+	if (append) {
+		for (i = 0; i < n && apps_n < RKPVB_MAX_APPS; i++) {
+			bool dup = false;
+			for (j = 0; j < apps_n; j++) {
+				if (apps_tab[j].appid == tab[i].appid) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				apps_tab[apps_n++] = tab[i];
+		}
+		n = apps_n;
+	} else {
+		memcpy(apps_tab, tab, sizeof(apps_tab));
+		apps_n = n;
+	}
 	spin_unlock_irqrestore(&targets_lock, flags);
 	if (live && !READ_ONCE(shutting_down)) {
 		if (!READ_ONCE(all_apps)) {
