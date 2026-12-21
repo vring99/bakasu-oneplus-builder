@@ -296,6 +296,13 @@ static int target_of(kuid_t uid, char *pkg, size_t len)
 	return r;
 }
 
+static bool is_isolated_uid(kuid_t uid)
+{
+	unsigned int appid = __kuid_val(uid) % RKPVB_AID_USER_OFFSET;
+
+	return appid >= RKPVB_AID_ISOLATED_START && appid <= RKPVB_AID_ISOLATED_END;
+}
+
 static bool is_duck_uid(kuid_t uid)
 {
 	unsigned int raw_uid = __kuid_val(uid);
@@ -454,7 +461,28 @@ static bool cmdline_matches(const char *pkg, bool other_procs)
 		return false;
 	if (memcmp(buf, pkg, n))
 		return false;
-	return buf[n] == '\0' || (other_procs && buf[n] == ':');
+	return buf[n] == '\0' || (other_procs && (buf[n] == ':' || buf[n] == '_'));
+}
+
+// Match Duck main process, app-zygote, and isolated/child services (uid 90000..99999)
+// so owner and isolated grantee always see identical getEncoded() certificate bytes.
+static bool is_duck_current(void)
+{
+	struct mm_struct *mm;
+	unsigned long start;
+	char probe;
+
+	if (is_duck_uid(current_uid()))
+		return true;
+	if (cmdline_matches(TARGET_PKG, true))
+		return true;
+	if (is_isolated_uid(current_uid())) {
+		mm = current->mm;
+		start = mm ? READ_ONCE(mm->arg_start) : 0;
+		if (!start || peek_user(&probe, start, 1))
+			return true;
+	}
+	return false;
 }
 
 // ---- stepping past our breakpoint (atomic context) ------------------------
@@ -781,7 +809,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen, j;
 	bool strip_ext = READ_ONCE(hide_rkp);
 
-	if (!x509 || is_duck_uid(current_uid()) || !rkpvb_current_eligible())
+	if (!x509 || is_duck_current() || !rkpvb_current_eligible())
 		return;
 	if (peek_user(&exts, x509 + 0xc0, sizeof(exts)) || !exts)
 		return;
@@ -904,7 +932,7 @@ static void rkpvb_verify_hit(struct pt_regs *regs)
 	unsigned long flags;
 	int len, outlen, changed;
 
-	if (!sig || !tbs || is_duck_uid(current_uid()) || !rkpvb_current_eligible())
+	if (!sig || !tbs || is_duck_current() || !rkpvb_current_eligible())
 		return;
 	ulen = regs->regs[3];
 	if (ulen < 32 || ulen > RKPVB_DER_TBS_MAX)
