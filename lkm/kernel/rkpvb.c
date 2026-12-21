@@ -884,10 +884,16 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 				did = true;
 		}
 		if (did) {
-			if (poke_user(st.data, kbuf, newlen))
+			if (poke_user(st.data, kbuf, newlen)) {
+				dlog("i2d_X509 EFAULT poke st.data=%lx len=%d tid=%d comm=%s\n",
+				     st.data, newlen, current->pid, current->comm);
 				return;
-			if (poke_user(os, &newlen, sizeof(newlen)))
+			}
+			if (poke_user(os, &newlen, sizeof(newlen))) {
+				dlog("i2d_X509 EFAULT poke os=%lx tid=%d comm=%s\n",
+				     os, current->pid, current->comm);
 				return;
+			}
 		}
 
 		// Extract original cached signed TBS (if still attached).
@@ -952,17 +958,24 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 
 		if (der_mode == 1) {
 			unsigned long enc_zero[3] = { 0, 0, 0 };
-			if (poke_user(cinf + 0x50, enc_zero, sizeof(enc_zero)))
+			if (poke_user(cinf + 0x50, enc_zero, sizeof(enc_zero))) {
+				dlog("i2d_X509 EFAULT poke cinf_enc tid=%d comm=%s\n",
+				     current->pid, current->comm);
 				return;
+			}
 		} else {
-			if (cached_buf && poke_user(x509 + 0xf0, &zero, sizeof(zero)))
+			if (cached_buf && poke_user(x509 + 0xf0, &zero, sizeof(zero))) {
+				dlog("i2d_X509 EFAULT poke cached_buf tid=%d comm=%s\n",
+				     current->pid, current->comm);
 				return;
+			}
 		}
 
 		atomic_inc(&patched_count);
 		atomic_inc(&rkpvb_der_displayed);
-		dlog("i2d_X509 mode=%d re-encoded RKP pid=%d len=%d->%d tbs=%lu\n",
-		     der_mode, current->tgid, st.length, newlen, tbs_len);
+		dlog("i2d_X509 mode=%d re-encoded RKP pid=%d tid=%d comm=%s x0=%lx x1=%lx len=%d->%d tbs=%lu\n",
+		     der_mode, current->tgid, current->pid, current->comm, x509, regs->regs[1],
+		     st.length, newlen, tbs_len);
 		return;
 	}
 }
@@ -982,16 +995,28 @@ static void rkpvb_verify_hit(struct pt_regs *regs)
 		return;
 	if (sig_len == 0 || sig_len > 1024 || ulen < 32 || ulen > RKPVB_DER_TBS_MAX)
 		return;
-	if (rkpvb_bytes_fp(sig, (unsigned int)sig_len, &fp) ||
-	    !rkpvb_signature_recorded(fp, (unsigned int)sig_len, &rec_tbs, &rec_len))
+	if (rkpvb_bytes_fp(sig, (unsigned int)sig_len, &fp)) {
+		if (sig_len >= 40 && sig_len <= 160 && ulen >= 200 && ulen <= 2000)
+			dlog("EVP_DigestVerify fp_fail pid=%d tid=%d comm=%s sig_len=%lu ulen=%lu\n",
+			     current->tgid, current->pid, current->comm, sig_len, ulen);
 		return;
+	}
+	if (!rkpvb_signature_recorded(fp, (unsigned int)sig_len, &rec_tbs, &rec_len)) {
+		if (sig_len >= 40 && sig_len <= 160 && ulen >= 200 && ulen <= 2000)
+			dlog("EVP_DigestVerify miss_rec pid=%d tid=%d comm=%s sig_len=%lu ulen=%lu fp=%llx\n",
+			     current->tgid, current->pid, current->comm, sig_len, ulen, (unsigned long long)fp);
+		return;
+	}
 	if (rec_tbs && rec_len > 32 && rec_len <= RKPVB_DER_TBS_MAX &&
 	    !peek_user(&first_byte, rec_tbs, 1) && first_byte == 0x30) {
 		regs->regs[3] = rec_tbs;
 		regs->regs[4] = rec_len;
 		atomic_inc(&rkpvb_der_verified);
-		dlog("EVP_DigestVerify swapped signed TBS pid=%d %lu->%u\n",
-		     current->tgid, ulen, rec_len);
+		dlog("EVP_DigestVerify swapped signed TBS pid=%d tid=%d comm=%s %lu->%u\n",
+		     current->tgid, current->pid, current->comm, ulen, rec_len);
+	} else {
+		dlog("EVP_DigestVerify bad_tbs pid=%d tid=%d comm=%s rec_tbs=%lx rec_len=%u b0=0x%02x\n",
+		     current->tgid, current->pid, current->comm, rec_tbs, rec_len, first_byte);
 	}
 }
 
@@ -1225,7 +1250,8 @@ static void arm_task(struct task_struct *task)
 
 	atomic_inc(&arm_total);
 	atomic_dec(&arm_inflight);
-	dlog("armed tid=%d (%lluus)\n", task->pid, (unsigned long long)dt_us);
+	if (debug >= 2)
+		pr_info(RKPVB_TAG "armed tid=%d (%lluus)\n", task->pid, (unsigned long long)dt_us);
 }
 
 // task_work body: a tracked thread self-arms just before returning to user.
