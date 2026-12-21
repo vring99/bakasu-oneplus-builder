@@ -307,6 +307,83 @@ static unsigned long decode_bl_target(unsigned long pc, uint32_t insn)
 	return (unsigned long)((int64_t)pc + (int64_t)imm * 4);
 }
 
+// Verify that libcrypto uses BoringSSL's 24-byte ASN1_ENCODING {enc, len, CRYPTO_BUFFER *buf}
+// layout where asn1_enc_free frees +0x10 via CRYPTO_BUFFER_free and asn1_enc_restore checks
+// +0x08 (len) == 0. Returns 1 when verified, 0 otherwise.
+static int verify_boringssl_enc_layout(int fd, const char *libpath)
+{
+	unsigned long sym_free = 0, sym_cbfree = 0, sym_item_i2d = 0, mv = 0;
+	unsigned long ex_free = 0, ex_i2d = 0;
+	uint32_t stub[32], body[240], callee[40];
+	int i, k, enc_free_ok = 0, enc_rest_ok = 0;
+
+	if (elf_symval(libpath, "ASN1_item_free", &sym_free, &mv) ||
+	    elf_symval(libpath, "CRYPTO_BUFFER_free", &sym_cbfree, &mv) ||
+	    elf_symval(libpath, "ASN1_item_i2d", &sym_item_i2d, &mv))
+		return 0;
+
+	if (!elf_read_insns(fd, sym_free, stub, 24)) {
+		for (i = 0; i < 24; i++) {
+			ex_free = decode_bl_target(sym_free + (unsigned long)i * 4, stub[i]);
+			if (ex_free)
+				break;
+		}
+	}
+	if (ex_free && !elf_read_insns(fd, ex_free, body, 240)) {
+		for (i = 0; i < 240 && !enc_free_ok; i++) {
+			unsigned long tgt = decode_bl_target(ex_free + (unsigned long)i * 4, body[i]);
+			int has_ldrsw18 = 0, has_ldr10_x0 = 0, has_cb_bl = 0;
+			if (!tgt || elf_read_insns(fd, tgt, callee, 40))
+				continue;
+			for (k = 0; k < 40; k++) {
+				// ldrsw x?, [x?, #0x18]: imm12 = 0x18/4 = 6 -> (6<<10)=0x1800
+				if ((callee[k] & 0xFFFFFC00U) == 0xB9801800U)
+					has_ldrsw18 = 1;
+				// ldr x0, [x?, #0x10]: imm12 = 0x10/8 = 2 -> (2<<10)=0x0800, Rt=0
+				if ((callee[k] & 0xFFFFFC1FU) == 0xF9400800U)
+					has_ldr10_x0 = 1;
+				if (decode_bl_target(tgt + (unsigned long)k * 4, callee[k]) == sym_cbfree)
+					has_cb_bl = 1;
+			}
+			if (has_ldrsw18 && has_ldr10_x0 && has_cb_bl)
+				enc_free_ok = 1;
+		}
+	}
+
+	if (!elf_read_insns(fd, sym_item_i2d, stub, 32)) {
+		for (i = 0; i < 32; i++) {
+			ex_i2d = decode_bl_target(sym_item_i2d + (unsigned long)i * 4, stub[i]);
+			if (ex_i2d)
+				break;
+		}
+	}
+	if (ex_i2d && !elf_read_insns(fd, ex_i2d, body, 200)) {
+		for (i = 0; i < 200 && !enc_rest_ok; i++) {
+			unsigned long tgt = decode_bl_target(ex_i2d + (unsigned long)i * 4, body[i]);
+			int has_ldrsw18 = 0, has_len_cbz = 0;
+			if (!tgt || elf_read_insns(fd, tgt, callee, 40))
+				continue;
+			for (k = 0; k < 40; k++) {
+				if ((callee[k] & 0xFFFFFC00U) == 0xB9801800U)
+					has_ldrsw18 = 1;
+				// ldr xRt, [x?, #0x8] followed by cbz xRt, ...
+				if (k + 1 < 40 && (callee[k] & 0xFFFFFC00U) == 0xF9400400U) {
+					uint32_t rt = callee[k] & 31U;
+					if ((callee[k + 1] & 0xFF00001FU) == (0xB4000000U | rt))
+						has_len_cbz = 1;
+				}
+			}
+			if (has_ldrsw18 && has_len_cbz)
+				enc_rest_ok = 1;
+		}
+	}
+
+	return enc_free_ok && enc_rest_ok;
+}
+
+// Detect BoringSSL X509 struct layout in libpath and resolve i2d_X509/EVP_DigestVerify VAs.
+// Returns 0 and sets out_mode (1=classic cert_info with CRYPTO_BUFFER ASN1_ENCODING,
+// 2=flat CRYPTO_BUFFER) on verified match, or -1 to safely fall back to der_mode=0.
 static int detect_der_layout(const char *libpath, unsigned long base,
 			     int *out_mode, unsigned long *out_encode,
 			     unsigned long *out_verify)
@@ -339,6 +416,7 @@ static int detect_der_layout(const char *libpath, unsigned long base,
 	// X509_get_ext: ldr xR, [x0, #0] followed by ldr x0, [xR, #0x48]
 	// X509_get0_signature: ldr x?, [x2, #0x10]
 	// X509_CINF_it -> ASN1_AUX.enc_offset == 0x50
+	// ASN1_ENCODING layout verified as {enc, len, CRYPTO_BUFFER *buf}
 	{
 		int has_ext1 = 0, has_sig1 = 0, has_enc50 = 0;
 		for (i = 0; i + 1 < 12; i++) {
@@ -372,7 +450,7 @@ static int detect_der_layout(const char *libpath, unsigned long base,
 			    enc_off == 0x50U)
 				has_enc50 = 1;
 		}
-		if (has_ext1 && has_sig1 && has_enc50) {
+		if (has_ext1 && has_sig1 && has_enc50 && verify_boringssl_enc_layout(fd, libpath)) {
 			close(fd);
 			*out_mode = 1;
 			*out_encode = base + (sym_i2d - mv);

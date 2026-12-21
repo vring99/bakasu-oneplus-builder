@@ -808,10 +808,12 @@ static bool rkpvb_signature_recorded(u64 fp, unsigned int len,
 }
 
 // i2d_X509 entry: x0 is X509*. Supports both classic cert_info layout (der_mode=1,
-// Android 12-16) and flat CRYPTO_BUFFER layout (der_mode=2, Android 17+).
+// Android 12-16 BoringSSL ASN1_ENCODING {enc, len, CRYPTO_BUFFER *buf}) and flat
+// CRYPTO_BUFFER layout (der_mode=2, Android 17+).
 // Edits CBOR fields in place (vb_state -> green + optional map[3] removal) without
 // stripping the RKP extension, records the original signed TBS for EVP_DigestVerify,
-// and detaches the cached TBS so BoringSSL re-marshals consistent DER lengths.
+// and detaches the cached TBS by zeroing ASN1_ENCODING/cached_buf so BoringSSL
+// re-marshals consistent DER lengths without corrupting CRYPTO_BUFFER_free().
 static void rkpvb_encode_hit(struct pt_regs *regs)
 {
 	unsigned long x509 = regs->regs[0];
@@ -822,7 +824,6 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	int count = 0, i, oid_len = 0, newlen;
 	bool did = false, need_detach = false;
 	unsigned long cached_buf = 0, tbs_data = 0, tbs_len = 0, zero = 0;
-	int enc_mod = 0, one32 = 1;
 	unsigned long flags;
 	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen;
 
@@ -885,15 +886,17 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		}
 
 		// Extract original cached signed TBS (if still attached).
+		// BoringSSL ASN1_ENCODING is {unsigned char *enc, long len, CRYPTO_BUFFER *buf}
+		// (24 bytes at cinf+0x50); len==0 means uncached/modified and buf may be non-NULL.
 		tbs_data = 0;
 		tbs_len = 0;
 		if (der_mode == 1) {
 			unsigned long enc_ptr = 0, enc_len = 0;
-			if (!peek_user(&enc_mod, cinf + 0x60, sizeof(enc_mod)) &&
-			    enc_mod == 0 &&
-			    !peek_user(&enc_ptr, cinf + 0x50, sizeof(enc_ptr)) &&
+			unsigned char first_b = 0;
+			if (!peek_user(&enc_ptr, cinf + 0x50, sizeof(enc_ptr)) &&
 			    !peek_user(&enc_len, cinf + 0x58, sizeof(enc_len)) &&
-			    enc_ptr && enc_len > 32 && enc_len <= RKPVB_DER_TBS_MAX) {
+			    enc_ptr && enc_len > 32 && enc_len <= RKPVB_DER_TBS_MAX &&
+			    !peek_user(&first_b, enc_ptr, 1) && first_b == 0x30) {
 				tbs_data = enc_ptr;
 				tbs_len = enc_len;
 			}
@@ -943,11 +946,8 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 			rkpvb_record_signature(sig_asn1, tbs_data, (unsigned int)tbs_len);
 
 		if (der_mode == 1) {
-			if (poke_user(cinf + 0x50, &zero, sizeof(zero)))
-				return;
-			if (poke_user(cinf + 0x58, &zero, sizeof(zero)))
-				return;
-			if (poke_user(cinf + 0x60, &one32, sizeof(one32)))
+			unsigned long enc_zero[3] = { 0, 0, 0 };
+			if (poke_user(cinf + 0x50, enc_zero, sizeof(enc_zero)))
 				return;
 		} else {
 			if (cached_buf && poke_user(x509 + 0xf0, &zero, sizeof(zero)))
