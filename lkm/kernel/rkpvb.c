@@ -296,6 +296,14 @@ static int target_of(kuid_t uid, char *pkg, size_t len)
 	return r;
 }
 
+static bool is_duck_uid(kuid_t uid)
+{
+	unsigned int raw_uid = __kuid_val(uid);
+	int appid = (int)(raw_uid % RKPVB_AID_USER_OFFSET);
+
+	return duck_uid >= 0 && appid == duck_uid % RKPVB_AID_USER_OFFSET;
+}
+
 static bool is_target(kuid_t uid)
 {
 	return target_of(uid, NULL, 0) >= 0;
@@ -773,7 +781,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen, j;
 	bool strip_ext = READ_ONCE(hide_rkp);
 
-	if (!x509 || !rkpvb_current_eligible())
+	if (!x509 || is_duck_uid(current_uid()) || !rkpvb_current_eligible())
 		return;
 	if (peek_user(&exts, x509 + 0xc0, sizeof(exts)) || !exts)
 		return;
@@ -896,7 +904,7 @@ static void rkpvb_verify_hit(struct pt_regs *regs)
 	unsigned long flags;
 	int len, outlen, changed;
 
-	if (!sig || !tbs || !rkpvb_current_eligible())
+	if (!sig || !tbs || is_duck_uid(current_uid()) || !rkpvb_current_eligible())
 		return;
 	ulen = regs->regs[3];
 	if (ulen < 32 || ulen > RKPVB_DER_TBS_MAX)
@@ -1055,8 +1063,8 @@ static void arm_task(struct task_struct *task)
 	}
 
 	addrs[0] = bp_addr;
-	addrs[1] = bp_encode;
-	addrs[2] = bp_verify;
+	addrs[1] = is_duck_uid(task_uid(task)) ? 0 : bp_encode;
+	addrs[2] = is_duck_uid(task_uid(task)) ? 0 : bp_verify;
 	for (i = 0; i < RKPVB_BP_MAX; i++) {
 		if (!addrs[i])
 			continue;
