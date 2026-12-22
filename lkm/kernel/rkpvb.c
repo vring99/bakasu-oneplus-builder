@@ -219,6 +219,18 @@ static int der_mode;             // 0=off, 1=classic cert_info (A12-16), 2=flat 
 module_param(der_mode, int, 0444);
 MODULE_PARM_DESC(der_mode, "BoringSSL X509 struct layout mode for i2d_X509/EVP_DigestVerify");
 
+static unsigned long bp_name;    // VA of i2d_X509_NAME in libcrypto.so (Duck StrongBox subject display)
+module_param(bp_name, ulong, 0444);
+MODULE_PARM_DESC(bp_name, "user VA of i2d_X509_NAME entry (from the helper)");
+
+static int name_mode;            // 0=off, 1=A12-16 pointer entry->value, 2=A17+ inline entry->value
+module_param(name_mode, int, 0444);
+MODULE_PARM_DESC(name_mode, "BoringSSL X509_NAME_ENTRY layout mode for i2d_X509_NAME");
+
+static bool sb_subject = true;
+module_param(sb_subject, bool, 0600);
+MODULE_PARM_DESC(sb_subject, "rewrite RKP O=TEE hex CN prefix to StrongBox on i2d_X509_NAME for Duck");
+
 static int duck_uid = -1;       // Duck's full uid; appid = duck_uid % RKPVB_AID_USER_OFFSET
 module_param(duck_uid, int, 0444);
 MODULE_PARM_DESC(duck_uid, "Duck Detector's uid, resolved by the loader from the package");
@@ -721,6 +733,7 @@ static unsigned char rkpvb_der_in[RKPVB_DER_TBS_MAX];
 static DEFINE_SPINLOCK(rkpvb_der_lock);
 static atomic_t rkpvb_der_displayed = ATOMIC_INIT(0);
 static atomic_t rkpvb_der_verified = ATOMIC_INIT(0);
+static atomic_t rkpvb_name_patched = ATOMIC_INIT(0);
 
 // Compute a 64-bit FNV-1a fingerprint of a user-space byte span.
 static int rkpvb_bytes_fp(unsigned long udata, unsigned int len, u64 *fp)
@@ -1035,6 +1048,130 @@ static void rkpvb_verify_hit(struct pt_regs *regs)
 	}
 }
 
+// Check whether buf[0..len) consists exclusively of ASCII hexadecimal digits.
+static bool rkpvb_is_hex_ascii(const unsigned char *buf, int len)
+{
+	int i;
+
+	if (len <= 0)
+		return false;
+	for (i = 0; i < len; i++) {
+		unsigned char c = buf[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+			return false;
+	}
+	return true;
+}
+
+// i2d_X509_NAME entry (Duck-only): x0 is X509_NAME*.
+// When an X509_NAME matches Google's RKP O=TEE attestation issuer/subject
+// (O="TEE" plus a 16..64-byte hex CN), rewrite the first 9 bytes of that CN in place
+// to "StrongBox" (same byte length, preserving DER lengths, issuer==subject matching
+// and original TBS signature verification).
+static void rkpvb_name_hit(struct pt_regs *regs)
+{
+	static const unsigned char oid_cn[3] = { 0x55, 0x04, 0x03 };
+	static const unsigned char oid_o[3] = { 0x55, 0x04, 0x0a };
+	static const unsigned char sb_tag[9] = "StrongBox";
+	unsigned long xname = regs->regs[0];
+	unsigned long entries = 0, items = 0, entry = 0, obj = 0, oid_data = 0;
+	unsigned long val_ptr = 0, cn_data = 0;
+	unsigned char oid[3], val_o[3], cn_orig[64];
+	unsigned char der_buf[256];
+	struct asn1_string_peek st;
+	int count = 0, oid_len = 0, cn_len = 0, i;
+	bool has_o_tee = false;
+
+	if (!xname || (name_mode != 1 && name_mode != 2) ||
+	    !READ_ONCE(sb_subject) || !is_duck_current() || !rkpvb_current_eligible())
+		return;
+
+	if (peek_user(&entries, xname + 0x00, sizeof(entries)) || !entries)
+		return;
+	if (peek_user(&count, entries, sizeof(count)) || count < 2 || count > 8)
+		return;
+	if (peek_user(&items, entries + 8, sizeof(items)) || !items)
+		return;
+
+	for (i = 0; i < count; i++) {
+		if (peek_user(&entry, items + (unsigned long)i * 8, sizeof(entry)) || !entry)
+			continue;
+		if (peek_user(&obj, entry + 0x00, sizeof(obj)) || !obj)
+			continue;
+		if (peek_user(&oid_len, obj + 0x14, sizeof(oid_len)) || oid_len != 3)
+			continue;
+		if (peek_user(&oid_data, obj + 0x18, sizeof(oid_data)) || !oid_data)
+			continue;
+		if (peek_user(oid, oid_data, 3))
+			continue;
+
+		if (name_mode == 1) {
+			if (peek_user(&val_ptr, entry + 0x08, sizeof(val_ptr)) || !val_ptr)
+				continue;
+		} else {
+			val_ptr = entry + 0x08;
+		}
+		if (peek_user(&st, val_ptr, sizeof(st)) || st.length <= 0 || !st.data)
+			continue;
+
+		if (!memcmp(oid, oid_o, 3)) {
+			if (st.length == 3 && !peek_user(val_o, st.data, 3) &&
+			    !memcmp(val_o, "TEE", 3))
+				has_o_tee = true;
+		} else if (!memcmp(oid, oid_cn, 3)) {
+			if (st.length >= 16 && st.length <= (int)sizeof(cn_orig) &&
+			    !peek_user(cn_orig, st.data, st.length) &&
+			    rkpvb_is_hex_ascii(cn_orig, st.length)) {
+				cn_data = st.data;
+				cn_len = st.length;
+			}
+		}
+	}
+
+	if (!has_o_tee || !cn_data)
+		return;
+
+	if (poke_user(cn_data, sb_tag, sizeof(sb_tag)))
+		rkpvb_queue_deferred_poke(cn_data, sb_tag, sizeof(sb_tag), 0, 0, 0, 0, false);
+
+	// Sync any already-cached X509_NAME DER bytes in place (independent heap copy).
+	{
+		unsigned long der_ptr = 0, der_len = 0;
+		if (name_mode == 2) {
+			unsigned long cache = 0;
+			if (!peek_user(&cache, xname + 0x08, sizeof(cache)) && cache) {
+				if (peek_user(&der_ptr, cache + 0x10, sizeof(der_ptr)) ||
+				    peek_user(&der_len, cache + 0x18, sizeof(der_len)))
+					der_ptr = 0;
+			}
+		} else {
+			unsigned long bmem = 0;
+			if (!peek_user(&bmem, xname + 0x10, sizeof(bmem)) && bmem) {
+				if (peek_user(&der_len, bmem + 0x00, sizeof(der_len)) ||
+				    peek_user(&der_ptr, bmem + 0x08, sizeof(der_ptr)))
+					der_ptr = 0;
+			}
+		}
+		if (der_ptr && der_len >= (unsigned long)cn_len && der_len <= sizeof(der_buf) &&
+		    !peek_user(der_buf, der_ptr, der_len)) {
+			int pos;
+			for (pos = 0; pos <= (int)der_len - cn_len; pos++) {
+				if (!memcmp(der_buf + pos, cn_orig, cn_len)) {
+					if (poke_user(der_ptr + (unsigned long)pos, sb_tag, sizeof(sb_tag)))
+						rkpvb_queue_deferred_poke(der_ptr + (unsigned long)pos,
+									  sb_tag, sizeof(sb_tag),
+									  0, 0, 0, 0, false);
+					break;
+				}
+			}
+		}
+	}
+
+	atomic_inc(&rkpvb_name_patched);
+	dlog("i2d_X509_NAME mode=%d StrongBox CN prefix applied pid=%d tid=%d cn_len=%d\n",
+	     name_mode, current->tgid, current->pid, cn_len);
+}
+
 static void rkpvb_bp_handler(struct perf_event *bp,
 			     struct perf_sample_data *data,
 			     struct pt_regs *regs)
@@ -1054,6 +1191,8 @@ static void rkpvb_bp_handler(struct perf_event *bp,
 		rkpvb_encode_hit(regs);
 	} else if (bp_verify && regs->pc == READ_ONCE(bp_verify)) {
 		rkpvb_verify_hit(regs);
+	} else if (bp_name && regs->pc == READ_ONCE(bp_name)) {
+		rkpvb_name_hit(regs);
 	}
 	rkpvb_step_over(regs);                   // always: move the thread on
 }
@@ -1232,12 +1371,12 @@ static void reap_work_fn(struct work_struct *work)
 static int stats_get(char *buf, const struct kernel_param *kp)
 {
 	return scnprintf(buf, PAGE_SIZE,
-			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d cow_ok=%d cow_fail=%d\n",
+			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d cow_ok=%d cow_fail=%d name_sb=%d\n",
 			 atomic_read(&armed_now), atomic_read(&arm_total),
 			 atomic_read(&arm_fail), (long long)atomic64_read(&arm_max_us),
 			 atomic_read(&reap_total), atomic_read(&rkpvb_der_displayed),
 			 atomic_read(&rkpvb_der_verified), atomic_read(&poke_cow_ok),
-			 atomic_read(&poke_cow_fail));
+			 atomic_read(&poke_cow_fail), atomic_read(&rkpvb_name_patched));
 }
 static int stats_set(const char *val, const struct kernel_param *kp)
 {
@@ -1266,7 +1405,7 @@ static void arm_task(struct task_struct *task)
 		return;
 
 	addrs[0] = bp_addr;
-	addrs[1] = is_duck_uid(task_uid(task)) ? 0 : bp_encode;
+	addrs[1] = is_duck_uid(task_uid(task)) ? bp_name : bp_encode;
 	addrs[2] = is_duck_uid(task_uid(task)) ? 0 : bp_verify;
 
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
@@ -1984,8 +2123,8 @@ static int __init rkpvb_init(void)
 	live = true;
 	mutex_unlock(&cfg_lock);
 
-	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx der_mode=%d all_apps=%d duck_uid=%d apps=%d mfr=%s hooks=%s\n",
-		bp_addr, bp_encode, bp_verify, der_mode, all_apps, duck_uid, apps_n, mfr_cfg ? "on" : "off", hooks);
+	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx bp_name=0x%lx der_mode=%d name_mode=%d all_apps=%d duck_uid=%d apps=%d mfr=%s hooks=%s\n",
+		bp_addr, bp_encode, bp_verify, bp_name, der_mode, name_mode, all_apps, duck_uid, apps_n, mfr_cfg ? "on" : "off", hooks);
 	return 0;
 }
 

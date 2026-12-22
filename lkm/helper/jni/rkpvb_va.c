@@ -519,6 +519,71 @@ static int detect_der_layout(const char *libpath, unsigned long base,
 	return -1;
 }
 
+// Detect BoringSSL X509_NAME_ENTRY value layout (1=pointer at +0x8 for A12-16,
+// 2=inline ASN1_STRING at +0x8 for A17+) and resolve i2d_X509_NAME VA.
+// Returns 0 on verified match, -1 to safely leave bp_name/name_mode disabled.
+static int detect_name_layout(const char *libpath, unsigned long base,
+			      int *out_mode, unsigned long *out_bp_name)
+{
+	unsigned long sym_i2d_name = 0, sym_cnt = 0, sym_obj = 0, sym_data = 0, mv = 0;
+	uint32_t cnt_code[12], obj_code[8], data_code[8];
+	int fd, i, has_cnt = 0, has_obj = 0, mode = 0;
+
+	*out_mode = 0;
+	*out_bp_name = 0;
+
+	if (elf_symval(libpath, "i2d_X509_NAME", &sym_i2d_name, &mv) ||
+	    elf_symval(libpath, "X509_NAME_entry_count", &sym_cnt, &mv) ||
+	    elf_symval(libpath, "X509_NAME_ENTRY_get_object", &sym_obj, &mv) ||
+	    elf_symval(libpath, "X509_NAME_ENTRY_get_data", &sym_data, &mv))
+		return -1;
+
+	fd = open(libpath, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	if (elf_read_insns(fd, sym_cnt, cnt_code, 12) ||
+	    elf_read_insns(fd, sym_obj, obj_code, 8) ||
+	    elf_read_insns(fd, sym_data, data_code, 8)) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+
+	for (i = 0; i < 12; i++) {
+		// ldr x?, [x0, #0]: 0xF9400000 | Rt
+		if ((cnt_code[i] & 0xFFFFFFE0U) == 0xF9400000U) {
+			has_cnt = 1;
+			break;
+		}
+	}
+	for (i = 0; i < 8; i++) {
+		// ldr x0, [x0, #0]: 0xF9400000
+		if (obj_code[i] == 0xF9400000U) {
+			has_obj = 1;
+			break;
+		}
+	}
+	for (i = 0; i < 8; i++) {
+		// Mode 1 (A12-16): ldr x0, [x0, #0x8] -> 0xF9400400
+		if (data_code[i] == 0xF9400400U) {
+			mode = 1;
+			break;
+		}
+		// Mode 2 (A17+): add x?, x0, #0x8 -> 0x91002000 | Rd
+		if ((data_code[i] & 0xFFFFFFE0U) == 0x91002000U) {
+			mode = 2;
+			break;
+		}
+	}
+
+	if (!has_cnt || !has_obj || !mode)
+		return -1;
+
+	*out_mode = mode;
+	*out_bp_name = base + (sym_i2d_name - mv);
+	return 0;
+}
+
 // --has-rkp <xml>: inspect only <Certificate> blocks in a keybox XML and check
 // whether any decoded public certificate contains RKP provisioning OID
 // 1.3.6.1.4.1.11129.2.1.30 (DER: 06 0a 2b 06 01 04 01 d6 79 02 01 1e).
@@ -629,14 +694,19 @@ int main(int argc, char **argv)
 		else pid = atoi(argv[i]);
 	}
 	if (probe_lib) {
-		int dmode = 0;
-		unsigned long enc_va = 0, ver_va = 0;
-		if (detect_der_layout(probe_lib, 0, &dmode, &enc_va, &ver_va) == 0) {
+		int dmode = 0, nmode = 0;
+		unsigned long enc_va = 0, ver_va = 0, name_va = 0;
+		int der_ok = (detect_der_layout(probe_lib, 0, &dmode, &enc_va, &ver_va) == 0);
+		int name_ok = (detect_name_layout(probe_lib, 0, &nmode, &name_va) == 0);
+		if (der_ok)
 			printf("der_mode=%d\nbp_encode=0x%lx\nbp_verify=0x%lx\n", dmode, enc_va, ver_va);
-			return 0;
-		}
-		printf("der_mode=0\n");
-		return 1;
+		else
+			printf("der_mode=0\n");
+		if (name_ok)
+			printf("name_mode=%d\nbp_name=0x%lx\n", nmode, name_va);
+		else
+			printf("name_mode=0\n");
+		return (der_ok || name_ok) ? 0 : 1;
 	}
 	// self-test: resolve a symbol's st_value straight from an ELF file, no /proc
 	if (elf_only) {
@@ -669,14 +739,19 @@ int main(int argc, char **argv)
 	fprintf(stderr, "rkpvb_va: %s @ %s base=0x%lx st_value=0x%lx -> 0x%lx\n",
 		sym, libpath, base, stval, va);
 	if (all_mode) {
-		int dmode = 0;
-		unsigned long enc_va = 0, ver_va = 0;
+		int dmode = 0, nmode = 0;
+		unsigned long enc_va = 0, ver_va = 0, name_va = 0;
 		printf("bp_addr=0x%lx\n", va);
 		if (detect_der_layout(libpath, base, &dmode, &enc_va, &ver_va) == 0 &&
 		    dmode > 0 && enc_va && ver_va) {
 			printf("der_mode=%d\n", dmode);
 			printf("bp_encode=0x%lx\n", enc_va);
 			printf("bp_verify=0x%lx\n", ver_va);
+		}
+		if (detect_name_layout(libpath, base, &nmode, &name_va) == 0 &&
+		    nmode > 0 && name_va) {
+			printf("name_mode=%d\n", nmode);
+			printf("bp_name=0x%lx\n", name_va);
 		}
 		return 0;
 	}
