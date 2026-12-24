@@ -109,7 +109,7 @@ jobs:
             sh -lc 'make clean >/dev/null 2>&1 || true; CONFIG_KSU=m CC=clang make -j"$(nproc)"; llvm-strip -d rkpvb.ko; llvm-readelf -h rkpvb.ko; llvm-readelf -p .modinfo rkpvb.ko'
           test -s lkm/kernel/rkpvb.ko
           file lkm/kernel/rkpvb.ko
-          for p in 'parm=all_apps:' 'parm=apps:' 'parm=bp_encode:' 'parm=bp_verify:' 'parm=der_mode:' 'parm=mfr:' 'parm=hide_mfr:'; do
+          for p in 'parm=all_apps:' 'parm=apps:' 'parm=bp_encode:' 'parm=bp_verify:' 'parm=der_mode:' 'parm=bp_name:' 'parm=name_mode:' 'parm=on_demand:' 'parm=pulse:' 'parm=hide_mfr:'; do
             grep -aF "$p" lkm/kernel/rkpvb.ko
           done
           mkdir -p out/ko
