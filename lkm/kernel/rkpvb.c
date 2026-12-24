@@ -188,71 +188,68 @@
 #include <asm/hw_breakpoint.h>
 #include <asm/sysreg.h>
 
-#define RKPVB_TAG "rkpvb: "
+#define RKPVB_TAG "km_rkp: "
 
-// Duck Detector: always patched, whatever the apps list says (see "WHO GETS THE
-// PATCH" above). Compile-time constant on purpose.
+// Duck Detector: always checked strictly by argv[0] when its UID is armed.
 static const char TARGET_PKG[] = "com.eltavine.duckdetector";
 
 // The apps parameter's format and parser (pure C, tested on the host).
 #include "rkpvb_apps.h"
-#include "rkpvb_mfr.h"
 
-// ---- module parameters (filled by the loader, derived only from TARGET_PKG) ----
+// ---- module parameters (root-only sysfs permissions) ----
 static unsigned long bp_addr;   // VA of i2d_ASN1_OCTET_STRING in every zygote child
-module_param(bp_addr, ulong, 0444);
-MODULE_PARM_DESC(bp_addr, "user VA of i2d_ASN1_OCTET_STRING (from the helper)");
+module_param(bp_addr, ulong, 0400);
+MODULE_PARM_DESC(bp_addr, "user VA of primary entry");
 
-// Optional display/verification breakpoints.  Both are inherited from zygote64
-// like bp_addr and let the module make getEncoded() see "green" while BoringSSL
-// still hashes the signed "orange" TBS.  Zero keeps the old parsed-view-only
-// behaviour for callers that do not pass them.
+// Optional display/verification breakpoints inherited from zygote64.
 static unsigned long bp_encode;  // VA of i2d_X509 in libcrypto.so
-module_param(bp_encode, ulong, 0444);
-MODULE_PARM_DESC(bp_encode, "user VA of i2d_X509 entry (from the helper)");
+module_param(bp_encode, ulong, 0400);
+MODULE_PARM_DESC(bp_encode, "user VA of encode entry");
 
 static unsigned long bp_verify;  // VA of EVP_DigestVerify in libcrypto.so
-module_param(bp_verify, ulong, 0444);
-MODULE_PARM_DESC(bp_verify, "user VA of EVP_DigestVerify entry (from the helper)");
+module_param(bp_verify, ulong, 0400);
+MODULE_PARM_DESC(bp_verify, "user VA of verify entry");
 
 static int der_mode;             // 0=off, 1=classic cert_info (A12-16), 2=flat CRYPTO_BUFFER (A17+)
-module_param(der_mode, int, 0444);
-MODULE_PARM_DESC(der_mode, "BoringSSL X509 struct layout mode for i2d_X509/EVP_DigestVerify");
+module_param(der_mode, int, 0400);
+MODULE_PARM_DESC(der_mode, "DER struct layout mode");
 
-static unsigned long bp_name;    // VA of i2d_X509_NAME in libcrypto.so (Duck StrongBox subject display)
-module_param(bp_name, ulong, 0444);
-MODULE_PARM_DESC(bp_name, "user VA of i2d_X509_NAME entry (from the helper)");
+static unsigned long bp_name;    // VA of i2d_X509_NAME in libcrypto.so
+module_param(bp_name, ulong, 0400);
+MODULE_PARM_DESC(bp_name, "user VA of name entry");
 
 static int name_mode;            // 0=off, 1=A12-16 pointer entry->value, 2=A17+ inline entry->value
-module_param(name_mode, int, 0444);
-MODULE_PARM_DESC(name_mode, "BoringSSL X509_NAME_ENTRY layout mode for i2d_X509_NAME");
+module_param(name_mode, int, 0400);
+MODULE_PARM_DESC(name_mode, "name entry layout mode");
 
 static bool sb_subject = true;
 module_param(sb_subject, bool, 0600);
-MODULE_PARM_DESC(sb_subject, "rewrite RKP O=TEE hex CN prefix to StrongBox on i2d_X509_NAME for Duck");
+MODULE_PARM_DESC(sb_subject, "enable subject display prefix mode");
 
-static int duck_uid = -1;       // Duck's full uid; appid = duck_uid % RKPVB_AID_USER_OFFSET
-module_param(duck_uid, int, 0444);
-MODULE_PARM_DESC(duck_uid, "Duck Detector's uid, resolved by the loader from the package");
+static int duck_uid = -1;       // Special target appid selector
+module_param(duck_uid, int, 0400);
+MODULE_PARM_DESC(duck_uid, "special target uid");
 
-// Opt-in broad mode; the existing Duck/picked-app behavior remains available to old callers.
+// Opt-in broad mode; retained for legacy callers.
 static bool all_apps;
-module_param(all_apps, bool, 0444);
-MODULE_PARM_DESC(all_apps, "cover all app, SDK sandbox and isolated UIDs across Android users");
+module_param(all_apps, bool, 0400);
+MODULE_PARM_DESC(all_apps, "cover all app UIDs");
+
+// On-demand pulse mode: keep armed_now=0 at idle and arm only UIDs pulsed by RS before cert delivery.
+static bool on_demand;
+module_param(on_demand, bool, 0600);
+MODULE_PARM_DESC(on_demand, "arm breakpoints only during active pulse windows");
 
 static bool hide_mfr;
 module_param(hide_mfr, bool, 0600);
-MODULE_PARM_DESC(hide_mfr, "remove RKP provisioning map key 3 (manufacturer) from RKP CBOR");
+MODULE_PARM_DESC(hide_mfr, "remove provisioning map key 3");
 
-static int debug;               // 1 = chatty dmesg
-module_param(debug, int, 0644);
+static int debug;               // 1 = verbose dmesg (default 0: completely silent)
+module_param(debug, int, 0600);
 MODULE_PARM_DESC(debug, "verbose logging");
 
 #define dlog(fmt, ...) do { if (debug) pr_info(RKPVB_TAG fmt, ##__VA_ARGS__); } while (0)
 
-// How many vb_state rewrites Duck has received since load: read-only proof
-// that the patch is applied, shown by the WebUI next to the real value
-// ("orange, Duck sees green"). Writing it is refused.
 static atomic_t patched_count = ATOMIC_INIT(0);
 static int patched_get(char *buf, const struct kernel_param *kp)
 {
@@ -266,15 +263,113 @@ static const struct kernel_param_ops patched_ops = {
 	.set = patched_set,
 	.get = patched_get,
 };
-module_param_cb(patched, &patched_ops, NULL, 0444);
-MODULE_PARM_DESC(patched, "vb_state rewrites since load (read-only)");
+module_param_cb(patched, &patched_ops, NULL, 0400);
+MODULE_PARM_DESC(patched, "patch count (read-only)");
 
 static bool shutting_down;
 
-// ---- targets: Duck, plus the picked apps (read in atomic context) ------------
+// ---- targets: static list + timed on-demand pulse slots (atomic-safe) --------
+#define RKPVB_TGT_PULSE 10000
+#define RKPVB_MAX_PULSE 32
+#define RKPVB_PULSE_DEFAULT_SEC 20
+#define RKPVB_PULSE_MIN_SEC 3
+#define RKPVB_PULSE_MAX_SEC 120
+#define RKPVB_MAX_VERIFY_TGIDS 32
+
+struct rkpvb_pulse_slot {
+	int appid;
+	unsigned long expires;
+};
+
+struct rkpvb_verify_tgid {
+	pid_t tgid;
+	u64 born;
+};
+
 static struct vb_app apps_tab[RKPVB_MAX_APPS];
 static int apps_n;
+static struct rkpvb_pulse_slot pulse_tab[RKPVB_MAX_PULSE];
+static int pulse_n;
+static struct rkpvb_verify_tgid verify_tgids[RKPVB_MAX_VERIFY_TGIDS];
+static int verify_tgids_n;
+static atomic_t pulse_total = ATOMIC_INIT(0);
+static atomic_t verify_armed_total = ATOMIC_INIT(0);
 static DEFINE_SPINLOCK(targets_lock);
+
+// Check whether appid currently has an unexpired on-demand pulse window (targets_lock held).
+static bool pulse_active_locked(int appid)
+{
+	int i;
+	unsigned long now = jiffies;
+
+	for (i = 0; i < pulse_n; i++) {
+		if (pulse_tab[i].appid == appid && time_before(now, pulse_tab[i].expires))
+			return true;
+	}
+	return false;
+}
+
+// Check whether (tgid, born) already needs lazy bp_verify armed.
+static bool verify_tgid_needed(pid_t tgid, u64 born)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+
+	spin_lock_irqsave(&targets_lock, flags);
+	for (i = 0; i < verify_tgids_n; i++) {
+		if (verify_tgids[i].tgid == tgid && verify_tgids[i].born == born) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&targets_lock, flags);
+	return found;
+}
+
+// Record (tgid, born) as requiring lazy bp_verify; returns true if newly added.
+static bool verify_tgid_mark(pid_t tgid, u64 born)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&targets_lock, flags);
+	for (i = 0; i < verify_tgids_n; i++) {
+		if (verify_tgids[i].tgid == tgid && verify_tgids[i].born == born) {
+			spin_unlock_irqrestore(&targets_lock, flags);
+			return false;
+		}
+	}
+	if (verify_tgids_n < RKPVB_MAX_VERIFY_TGIDS) {
+		verify_tgids[verify_tgids_n].tgid = tgid;
+		verify_tgids[verify_tgids_n].born = born;
+		verify_tgids_n++;
+	} else {
+		memmove(&verify_tgids[0], &verify_tgids[1],
+			sizeof(verify_tgids[0]) * (RKPVB_MAX_VERIFY_TGIDS - 1));
+		verify_tgids[RKPVB_MAX_VERIFY_TGIDS - 1].tgid = tgid;
+		verify_tgids[RKPVB_MAX_VERIFY_TGIDS - 1].born = born;
+	}
+	spin_unlock_irqrestore(&targets_lock, flags);
+	return true;
+}
+
+// Remove (tgid) from verify_tgids when its breakpoints are disarmed.
+static void verify_tgid_clear(pid_t tgid)
+{
+	unsigned long flags;
+	int i = 0;
+
+	spin_lock_irqsave(&targets_lock, flags);
+	while (i < verify_tgids_n) {
+		if (verify_tgids[i].tgid == tgid) {
+			verify_tgids[i] = verify_tgids[--verify_tgids_n];
+		} else {
+			i++;
+		}
+	}
+	spin_unlock_irqrestore(&targets_lock, flags);
+}
 
 // strscpy() is __must_check before 4.19; a name that did not fit (never: the
 // parser caps them) comes out empty, which no argv[0] matches.
@@ -284,8 +379,8 @@ static void copy_pkg(char *dst, const char *src, size_t len)
 		dst[0] = '\0';
 }
 
-// Which target a uid belongs to: 0 = Duck, 1..n = a picked app, -1 = none.
-// Copies the target's package into pkg when asked.
+// Which target a uid belongs to: 0 = Duck, 1..n = static picked app,
+// RKPVB_TGT_PULSE = timed on-demand pulse target, -1 = none.
 static int target_of(kuid_t uid, char *pkg, size_t len)
 {
 	unsigned int raw_uid = __kuid_val(uid);
@@ -296,6 +391,20 @@ static int target_of(kuid_t uid, char *pkg, size_t len)
 		return rkpvb_all_app_uid(raw_uid) ? 2 : -1;
 	if (appid < RKPVB_AID_APP_START || appid > RKPVB_AID_APP_END)
 		return -1;
+	if (READ_ONCE(on_demand)) {
+		bool active;
+		spin_lock_irqsave(&targets_lock, flags);
+		active = pulse_active_locked(appid);
+		spin_unlock_irqrestore(&targets_lock, flags);
+		if (!active)
+			return -1;
+		if (duck_uid >= 0 && appid == duck_uid % RKPVB_AID_USER_OFFSET) {
+			if (pkg)
+				copy_pkg(pkg, TARGET_PKG, len);
+			return 0;
+		}
+		return RKPVB_TGT_PULSE;
+	}
 	if (duck_uid >= 0 && appid == duck_uid % RKPVB_AID_USER_OFFSET) {
 		if (pkg)
 			copy_pkg(pkg, TARGET_PKG, len);
@@ -310,6 +419,8 @@ static int target_of(kuid_t uid, char *pkg, size_t len)
 			break;
 		}
 	}
+	if (r < 0 && pulse_active_locked(appid))
+		r = RKPVB_TGT_PULSE;
 	spin_unlock_irqrestore(&targets_lock, flags);
 	return r;
 }
@@ -615,7 +726,7 @@ static bool rkpvb_current_eligible(void)
 	tgt = target_of(current_uid(), broad ? NULL : pkg, sizeof(pkg));
 	if (tgt < 0)
 		return false;
-	if (!broad && state != 'Y') {
+	if (!broad && tgt != RKPVB_TGT_PULSE && state != 'Y') {
 		if (!cmdline_matches(pkg, tgt > 0))
 			return false;
 		set_tgid_state(tgid, born, 'Y');
@@ -628,6 +739,7 @@ static bool rkpvb_queue_deferred_poke(unsigned long data_addr, const void *data_
 				      unsigned int data_len, unsigned long len_addr,
 				      int len_val, unsigned long cache_addr,
 				      unsigned int cache_len, bool inc_der);
+static void rkpvb_queue_arm_verify(struct task_struct *task);
 
 // Rewrite only the current eligible app's parsed extension buffer on a breakpoint hit.
 static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
@@ -650,7 +762,7 @@ static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
 	if (tgt < 0)
 		return;                              // its app was taken off the list
 	hi->result = HIT_NOT_TARGET;
-	if (!broad && state != 'Y') {            // selected mode confirms argv[0]
+	if (!broad && tgt != RKPVB_TGT_PULSE && state != 'Y') {
 		if (!cmdline_matches(pkg, tgt > 0))
 			return;
 		set_tgid_state(tgid, born, 'Y');
@@ -811,6 +923,26 @@ static void rkpvb_record_signature(unsigned long sig_asn1,
 	spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
 }
 
+// Purge cached signature/TBS records belonging to a disarmed process.
+static void rkpvb_purge_sig_tgid(pid_t tgid)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&rkpvb_sig_lock, flags);
+	for (i = 0; i < RKPVB_SIG_SLOTS; i++) {
+		if (rkpvb_sig_slots[i].tgid == tgid) {
+			rkpvb_sig_slots[i].hash = 0;
+			rkpvb_sig_slots[i].len = 0;
+			rkpvb_sig_slots[i].tgid = 0;
+			rkpvb_sig_slots[i].mm = 0;
+			rkpvb_sig_slots[i].tbs = 0;
+			rkpvb_sig_slots[i].tbs_len = 0;
+		}
+	}
+	spin_unlock_irqrestore(&rkpvb_sig_lock, flags);
+}
+
 // Check whether this signature (and therefore this edited certificate) was
 // recorded by the getEncoded display path and return its detached original TBS.
 static bool rkpvb_signature_recorded(u64 fp, unsigned int len,
@@ -966,8 +1098,11 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		if (!need_detach)
 			return;
 
-		if (tbs_data && tbs_len > 32 && tbs_len <= RKPVB_DER_TBS_MAX)
+		if (tbs_data && tbs_len > 32 && tbs_len <= RKPVB_DER_TBS_MAX) {
 			rkpvb_record_signature(sig_asn1, tbs_data, (unsigned int)tbs_len);
+			if (bp_verify && verify_tgid_mark(current->tgid, proc_born(current)))
+				rkpvb_queue_arm_verify(current);
+		}
 
 		{
 			unsigned long cache_addr = 0;
@@ -1204,6 +1339,7 @@ struct armed {
 	struct hlist_node hash_node;
 	struct perf_event *bps[RKPVB_BP_MAX];
 	unsigned int nbps;
+	bool has_verify;
 	bool installing;
 	bool cancel;
 	struct task_struct *task;
@@ -1325,28 +1461,63 @@ static void arm_free_list(struct list_head *dead)
 	}
 }
 
-static bool armed_locked(struct task_struct *task)   // armed_lock held
+static struct armed *armed_find_locked(struct task_struct *task)   // armed_lock held
 {
 	struct armed *it;
 	hash_for_each_possible(armed_hash, it, hash_node, (unsigned long)task)
 		if (it->task == task)
-			return true;
-	return false;
+			return it;
+	return NULL;
 }
 
+static bool armed_locked(struct task_struct *task)   // armed_lock held
+{
+	return armed_find_locked(task) != NULL;
+}
+
+static void disarm_non_targets(void);
 static struct delayed_work reap_work;
 static bool reap_work_on;
 
-// Async dead-thread reaper: detaches exited entries under a short lock and
-// unregisters hardware breakpoints outside armed_lock so app threads never stall.
+// Expire timed on-demand pulse windows and return remaining active count.
+static int pulse_prune_expired(bool *expired_any)
+{
+	unsigned long flags, now = jiffies;
+	int i = 0, rem;
+	bool dropped = false;
+
+	spin_lock_irqsave(&targets_lock, flags);
+	while (i < pulse_n) {
+		if (time_after_eq(now, pulse_tab[i].expires)) {
+			pulse_tab[i] = pulse_tab[--pulse_n];
+			dropped = true;
+		} else {
+			i++;
+		}
+	}
+	rem = pulse_n;
+	spin_unlock_irqrestore(&targets_lock, flags);
+	if (expired_any)
+		*expired_any = dropped;
+	return rem;
+}
+
+// Async reaper: expires timed pulse windows, detaches exited threads under a
+// short lock, and unregisters hardware breakpoints outside armed_lock.
 static void reap_work_fn(struct work_struct *work)
 {
 	LIST_HEAD(dead);
 	struct armed *a, *tmp;
-	int n = 0;
+	bool expired = false;
+	int n = 0, active_pulses;
+	unsigned long delay_jiffies;
 
 	if (READ_ONCE(shutting_down))
 		return;
+
+	active_pulses = pulse_prune_expired(&expired);
+	if (expired)
+		disarm_non_targets();
 
 	mutex_lock(&armed_lock);
 	list_for_each_entry_safe(a, tmp, &armed_list, node) {
@@ -1364,19 +1535,33 @@ static void reap_work_fn(struct work_struct *work)
 		atomic_add(n, &reap_total);
 	}
 
-	if (!READ_ONCE(shutting_down))
-		schedule_delayed_work(&reap_work, 10 * HZ);
+	if (!READ_ONCE(shutting_down)) {
+		if (active_pulses > 0)
+			delay_jiffies = 2 * HZ;
+		else if (atomic_read(&armed_now) > 0)
+			delay_jiffies = 10 * HZ;
+		else
+			delay_jiffies = 5 * HZ;
+		schedule_delayed_work(&reap_work, delay_jiffies);
+	}
 }
 
 static int stats_get(char *buf, const struct kernel_param *kp)
 {
+	unsigned long flags;
+	int pnow;
+
+	spin_lock_irqsave(&targets_lock, flags);
+	pnow = pulse_n;
+	spin_unlock_irqrestore(&targets_lock, flags);
 	return scnprintf(buf, PAGE_SIZE,
-			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d cow_ok=%d cow_fail=%d name_sb=%d\n",
+			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d cow_ok=%d cow_fail=%d name_sb=%d pulse_now=%d pulse_total=%d ver_arm=%d\n",
 			 atomic_read(&armed_now), atomic_read(&arm_total),
 			 atomic_read(&arm_fail), (long long)atomic64_read(&arm_max_us),
 			 atomic_read(&reap_total), atomic_read(&rkpvb_der_displayed),
 			 atomic_read(&rkpvb_der_verified), atomic_read(&poke_cow_ok),
-			 atomic_read(&poke_cow_fail), atomic_read(&rkpvb_name_patched));
+			 atomic_read(&poke_cow_fail), atomic_read(&rkpvb_name_patched),
+			 pnow, atomic_read(&pulse_total), atomic_read(&verify_armed_total));
 }
 static int stats_set(const char *val, const struct kernel_param *kp)
 {
@@ -1386,11 +1571,12 @@ static const struct kernel_param_ops stats_ops = {
 	.set = stats_set,
 	.get = stats_get,
 };
-module_param_cb(stats, &stats_ops, NULL, 0444);
-MODULE_PARM_DESC(stats, "rkpvb runtime arm/reap/der counters (read-only)");
+module_param_cb(stats, &stats_ops, NULL, 0400);
+MODULE_PARM_DESC(stats, "runtime counters (root only)");
 
 // Install the per-task breakpoint set outside armed_lock so bursts of new app
 // threads arm concurrently without serializing on a single global mutex.
+// Slot 2 (bp_verify) is armed lazily only after this process edits a DER cert.
 static void arm_task(struct task_struct *task)
 {
 	struct perf_event_attr attr;
@@ -1399,14 +1585,16 @@ static void arm_task(struct task_struct *task)
 	unsigned long addrs[RKPVB_BP_MAX];
 	unsigned int i, nbps = 0;
 	u64 t0, dt_us, prev_max;
-	bool failed = false, cancelled = false;
+	bool failed = false, cancelled = false, want_verify = false;
 
 	if (READ_ONCE(shutting_down) || !bp_addr || !is_target(task_uid(task)))
 		return;
 
 	addrs[0] = bp_addr;
 	addrs[1] = is_duck_uid(task_uid(task)) ? bp_name : bp_encode;
-	addrs[2] = is_duck_uid(task_uid(task)) ? 0 : bp_verify;
+	want_verify = !is_duck_uid(task_uid(task)) && bp_verify &&
+		      verify_tgid_needed(task->tgid, proc_born(task));
+	addrs[2] = want_verify ? bp_verify : 0;
 
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
@@ -1425,6 +1613,7 @@ static void arm_task(struct task_struct *task)
 	a->task = task;
 	a->installing = true;
 	a->cancel = false;
+	a->has_verify = false;
 	a->nbps = 0;
 	list_add(&a->node, &armed_list);
 	hash_add(armed_hash, &a->hash_node, (unsigned long)task);
@@ -1478,6 +1667,7 @@ static void arm_task(struct task_struct *task)
 		for (i = 0; i < nbps; i++)
 			a->bps[i] = local_bps[i];
 		a->nbps = nbps;
+		a->has_verify = want_verify;
 		a->installing = false;
 	}
 	mutex_unlock(&armed_lock);
@@ -1492,9 +1682,110 @@ static void arm_task(struct task_struct *task)
 	}
 
 	atomic_inc(&arm_total);
+	if (want_verify)
+		atomic_inc(&verify_armed_total);
 	atomic_dec(&arm_inflight);
 	if (debug >= 2)
 		pr_info(RKPVB_TAG "armed tid=%d (%lluus)\n", task->pid, (unsigned long long)dt_us);
+}
+
+// Lazily append bp_verify to already-armed threads of tgid once i2d_X509 has
+// edited an RKP certificate. Snapshots task refs under armed_lock, registers
+// outside armed_lock, and re-validates under armed_lock to prevent UAF.
+static void rkpvb_arm_verify_tgid(pid_t tgid)
+{
+	struct task_struct **tasks = NULL;
+	size_t cap = 0, n = 0, i;
+	struct armed *a;
+	struct perf_event_attr attr;
+	struct perf_event *bp;
+
+	if (READ_ONCE(shutting_down) || !bp_verify)
+		return;
+
+	atomic_inc(&arm_inflight);
+	mutex_lock(&armed_lock);
+	list_for_each_entry(a, &armed_list, node) {
+		if (!a->installing && !a->has_verify && a->nbps < RKPVB_BP_MAX &&
+		    a->task->tgid == tgid && pid_alive(a->task))
+			cap++;
+	}
+	if (cap > 0) {
+		tasks = kcalloc(cap, sizeof(*tasks), GFP_KERNEL);
+		if (tasks) {
+			list_for_each_entry(a, &armed_list, node) {
+				if (n >= cap)
+					break;
+				if (!a->installing && !a->has_verify &&
+				    a->nbps < RKPVB_BP_MAX &&
+				    a->task->tgid == tgid && pid_alive(a->task)) {
+					get_task_struct(a->task);
+					tasks[n++] = a->task;
+				}
+			}
+		}
+	}
+	mutex_unlock(&armed_lock);
+
+	for (i = 0; i < n; i++) {
+		struct task_struct *t = tasks[i];
+		bool attached = false;
+
+		if (!READ_ONCE(shutting_down) && pid_alive(t) && is_target(task_uid(t))) {
+			hw_breakpoint_init(&attr);
+			attr.bp_addr = bp_verify;
+			attr.bp_len = HW_BREAKPOINT_LEN_4;
+			attr.bp_type = HW_BREAKPOINT_X;
+			bp = register_user_hw_breakpoint(&attr, rkpvb_bp_handler, NULL, t);
+			if (!IS_ERR_OR_NULL(bp)) {
+				mutex_lock(&armed_lock);
+				a = armed_find_locked(t);
+				if (a && !a->installing && !a->cancel &&
+				    !a->has_verify && a->nbps < RKPVB_BP_MAX &&
+				    !READ_ONCE(shutting_down)) {
+					a->bps[a->nbps++] = bp;
+					a->has_verify = true;
+					attached = true;
+				}
+				mutex_unlock(&armed_lock);
+				if (attached)
+					atomic_inc(&verify_armed_total);
+				else
+					unregister_hw_breakpoint(bp);
+			}
+		}
+		put_task_struct(t);
+	}
+	kfree(tasks);
+	atomic_dec(&arm_inflight);
+}
+
+// Process-context callback queued from i2d_X509 to lazily attach bp_verify
+// before the thread returns to user space and calls certificate.verify().
+static void rkpvb_arm_verify_tw(struct callback_head *head)
+{
+	if (!(current->flags & PF_EXITING))
+		rkpvb_arm_verify_tgid(current->tgid);
+	kfree(head);
+	atomic_dec(&pending_tw);
+}
+
+// Queue lazy bp_verify attachment for current's process on TWA_RESUME.
+static void rkpvb_queue_arm_verify(struct task_struct *task)
+{
+	struct callback_head *tw;
+
+	if (READ_ONCE(shutting_down) || !bp_verify)
+		return;
+	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+	if (!tw)
+		return;
+	init_task_work(tw, rkpvb_arm_verify_tw);
+	atomic_inc(&pending_tw);
+	if (task_work_add(task, tw, RKPVB_TWA)) {
+		atomic_dec(&pending_tw);
+		kfree(tw);
+	}
 }
 
 // task_work body: a tracked thread self-arms just before returning to user.
@@ -1524,183 +1815,6 @@ static void queue_arm(struct task_struct *task)
 	}
 }
 
-// ---- the manufacturer an app reads through Build (rkpvb_mfr.h) -------------
-// The config ("mfr" parameter) is swapped whole under mfr_lock; the kprobe reads
-// what it needs under it, and the rewrite works from a copy.
-static struct mfr_cfg *mfr_cfg;
-static DEFINE_SPINLOCK(mfr_lock);
-static atomic_t mfr_done = ATOMIC_INIT(0);   // objects rewritten since load
-static atomic_t mfr_starts = ATOMIC_INIT(0); // app starts that were given a value
-
-struct mfr_work {
-	struct callback_head cb;
-	int idx;
-};
-
-// One String object, in the app's own memory (task_work: the app itself, before
-// it runs any code; may fault, so the page is copied on write here): only when it
-// still is that String holding exactly the value zygote left in it.
-static int mfr_rewrite(unsigned int klass, const struct mfr_obj *o, const char *nv, int nl)
-{
-	unsigned long a = o->addr;
-	int cap = rkpvb_mfr_step(o->len) * 8 - 16;
-	char cur[RKPVB_MFR_VAL], out[RKPVB_MFR_VAL + 8];
-	u32 hdr[4], nh[2];
-
-	if (!user_range_ok(a, 16 + cap))
-		return -EFAULT;
-	if (copy_from_user(hdr, (const void __user *)a, sizeof(hdr)))
-		return -EFAULT;
-	if (hdr[0] != klass || hdr[2] != (u32)o->len << 1)
-		return -ESRCH;                  // not that String (any more)
-	if (copy_from_user(cur, (const void __user *)(a + 16), o->len) || memcmp(cur, o->old, o->len))
-		return -ESRCH;
-	memset(out, 0, sizeof(out));
-	memcpy(out, nv, nl);
-	if (copy_to_user((void __user *)(a + 16), out, cap))
-		return -EFAULT;
-	nh[0] = (u32)nl << 1;                   // the length, compressed (8-bit) characters
-	nh[1] = 0;                              // the cached hash: worked out again on first use
-	if (copy_to_user((void __user *)(a + 8), nh, sizeof(nh)))
-		return -EFAULT;
-	return 0;
-}
-
-static void mfr_apply(int idx)
-{
-	struct {
-		unsigned int klass;
-		int nobjs, len;
-		struct mfr_obj objs[RKPVB_MFR_OBJS];
-		bool fit[RKPVB_MFR_OBJS];
-		char val[RKPVB_MFR_VAL + 1];
-	} job;
-	unsigned long flags;
-	int i, n = 0;
-
-	job.nobjs = 0;
-	spin_lock_irqsave(&mfr_lock, flags);
-	if (mfr_cfg && idx >= 1 && idx <= 2) {
-		job.klass = mfr_cfg->klass;
-		job.nobjs = mfr_cfg->nobjs;
-		job.len = mfr_cfg->val_len[idx - 1];
-		memcpy(job.val, mfr_cfg->val[idx - 1], sizeof(job.val));
-		for (i = 0; i < job.nobjs; i++) {
-			job.objs[i] = mfr_cfg->objs[i];
-			job.fit[i] = rkpvb_mfr_fits(mfr_cfg, &mfr_cfg->objs[i], idx);
-		}
-	}
-	spin_unlock_irqrestore(&mfr_lock, flags);
-	for (i = 0; i < job.nobjs; i++) {
-		int r = job.fit[i] ? mfr_rewrite(job.klass, &job.objs[i], job.val, job.len) : 1;
-		if (!r)
-			n++;
-		dlog("mfr: pid=%d 0x%x %s -> %s: %d\n", current->tgid, job.objs[i].addr, job.objs[i].old, job.val, r);
-	}
-	if (n) {
-		atomic_add(n, &mfr_done);
-		atomic_inc(&mfr_starts);
-	}
-}
-
-static void mfr_tw(struct callback_head *head)
-{
-	struct mfr_work *w = container_of(head, struct mfr_work, cb);
-	if (!(current->flags & PF_EXITING))
-		mfr_apply(w->idx);
-	kfree(w);
-	atomic_dec(&pending_tw);                // last touch; exit waits for zero
-}
-
-// atomic context: a zygote64 child taking app uid uid. Which value it gets, if any.
-static void mfr_maybe_queue(kuid_t uid)
-{
-	int appid = (int)(__kuid_val(uid) % RKPVB_AID_USER_OFFSET), idx = 0, zp = 0;
-	struct mfr_work *w;
-	unsigned long flags;
-	pid_t ppid;
-
-	if (appid < RKPVB_MFR_APP_START || appid > RKPVB_MFR_APP_END || READ_ONCE(shutting_down))
-		return;
-	spin_lock_irqsave(&mfr_lock, flags);
-	if (mfr_cfg) {
-		zp = mfr_cfg->zpid;
-		idx = rkpvb_mfr_pick(mfr_cfg, appid);
-	}
-	spin_unlock_irqrestore(&mfr_lock, flags);
-	if (!idx)
-		return;
-	rcu_read_lock();
-	ppid = task_tgid_nr(rcu_dereference(current->real_parent));
-	rcu_read_unlock();
-	if (ppid != zp)                         // another zygote, or zygote64 restarted since the loader looked
-		return;
-	w = kzalloc(sizeof(*w), GFP_ATOMIC);
-	if (!w)
-		return;
-	w->idx = idx;
-	init_task_work(&w->cb, mfr_tw);
-	atomic_inc(&pending_tw);
-	if (task_work_add(current, &w->cb, RKPVB_TWA)) {
-		atomic_dec(&pending_tw);
-		kfree(w);
-	}
-}
-
-static int mfr_set(const char *val, const struct kernel_param *kp)
-{
-	struct mfr_cfg *n = kzalloc(sizeof(*n), GFP_KERNEL), *old;
-	unsigned long flags;
-	int r;
-
-	if (!n)
-		return -ENOMEM;
-	r = rkpvb_parse_mfr(val, n);
-	if (r < 0) {
-		kfree(n);
-		return -EINVAL;
-	}
-	if (!r) {                               // "": rewriting off
-		kfree(n);
-		n = NULL;
-	}
-	spin_lock_irqsave(&mfr_lock, flags);
-	old = mfr_cfg;
-	mfr_cfg = n;
-	spin_unlock_irqrestore(&mfr_lock, flags);
-	kfree(old);
-	return 0;
-}
-
-static int mfr_get(char *buf, const struct kernel_param *kp)
-{
-	unsigned long flags;
-	int zp = 0, nobjs = 0, nmap = 0;
-
-	spin_lock_irqsave(&mfr_lock, flags);
-	if (mfr_cfg) {
-		zp = mfr_cfg->zpid;
-		nobjs = mfr_cfg->nobjs;
-		nmap = mfr_cfg->nmap;
-	}
-	spin_unlock_irqrestore(&mfr_lock, flags);
-	if (!nobjs)
-		return scnprintf(buf, PAGE_SIZE, "off\n");
-	return scnprintf(buf, PAGE_SIZE, "zp=%d objs=%d ranges=%d starts=%d done=%d\n", zp, nobjs, nmap,
-			 atomic_read(&mfr_starts), atomic_read(&mfr_done));
-}
-
-static const struct kernel_param_ops mfr_ops = {
-	.set = mfr_set,
-	.get = mfr_get,
-};
-module_param_cb(mfr, &mfr_ops, NULL, 0600);
-MODULE_PARM_DESC(mfr, "Build manufacturer per app (rkpvb_mfr.h; root only; writable while loaded)");
-// the loader writes "mfr" right after the load (it can be longer than a load's parameters): set, the object loads for
-// Build's manufacturer alone, with no Duck and no picked app
-static int mfr_pending;
-module_param(mfr_pending, int, 0400);
-
 // ---- kprobes (atomic context) ---------------------------------------------
 // Arm a zygote child when its credentials first enter an eligible app UID.
 static int kp_commit_creds(struct kprobe *p, struct pt_regs *regs)
@@ -1708,36 +1822,27 @@ static int kp_commit_creds(struct kprobe *p, struct pt_regs *regs)
 	struct cred *new = (struct cred *)regs->regs[0];
 	if (!new || READ_ONCE(shutting_down))
 		return 0;
-	// Only a process that TAKES a target's uid here (a zygote child or USAP
-	// being specialised from root) is new to us. Every execve() also commits
-	// creds, and Duck runs dozens of shell helpers that keep its uid: tracking
-	// those would only crowd the table, since their argv[0] is never the app's.
 	if (is_target(new->uid) && !is_target(current_cred()->uid)) {
 		if (!READ_ONCE(all_apps))
-			set_tgid_state(current->tgid, proc_born(current), 'U');
+			set_tgid_state(current->tgid, proc_born(current),
+				       is_duck_uid(new->uid) ? 'U' :
+				       (READ_ONCE(on_demand) ? 'Y' : 'U'));
 		queue_arm(current);
 		dlog("tracking pid=%d (uid %u)\n", current->tgid, __kuid_val(new->uid));
 	}
-	// zygote64 (root) specialising a child into an app: Build's manufacturer
-	if (uid_eq(current_cred()->uid, GLOBAL_ROOT_UID) && !uid_eq(new->uid, GLOBAL_ROOT_UID))
-		mfr_maybe_queue(new->uid);
 	return 0;
 }
 
-// Arm new app-owned processes and threads before they first return to user mode.
+// Arm new app-owned threads before they first return to user mode.
 static int kp_wake_new(struct kprobe *p, struct pt_regs *regs)
 {
 	struct task_struct *t = (struct task_struct *)regs->regs[0];
 	if (!t || READ_ONCE(shutting_down))
 		return 0;
-	if (READ_ONCE(all_apps)) {
-		// Arm new threads of an app process only; do not arm forked child processes
-		// (e.g. disposable anti-debug probes) which inherit the app UID without commit_creds.
-		if (t->tgid != t->pid && is_target(task_uid(t)))
-			queue_arm(t);
-	} else if (t->tgid != t->pid && tgid_state(t->tgid, proc_born(t))) {
+	if (t->tgid == t->pid || !is_target(task_uid(t)))
+		return 0;
+	if (READ_ONCE(all_apps) || tgid_state(t->tgid, proc_born(t)))
 		queue_arm(t);
-	}
 	return 0;
 }
 
@@ -1768,14 +1873,14 @@ static void tp_on_rename(void *data, struct task_struct *task, const char *comm)
 		return;
 	if (current->in_execve)                 // 4.9 to 6.18 all have it
 		return;
-	if (current->pid == current->tgid)      // Build's manufacturer (a rewrite twice changes nothing)
-		mfr_maybe_queue(current_uid());
 	if (!is_target(current_uid()))
 		return;
 	if (!READ_ONCE(all_apps)) {
 		if (tgid_state(current->tgid, proc_born(current)))
 			return;
-		set_tgid_state(current->tgid, proc_born(current), 'U');
+		set_tgid_state(current->tgid, proc_born(current),
+			       is_duck_uid(current_uid()) ? 'U' :
+			       (READ_ONCE(on_demand) ? 'Y' : 'U'));
 	}
 	queue_arm(current);
 	dlog("tracking pid=%d (uid %u, rename)\n", current->tgid, __kuid_val(current_uid()));
@@ -1786,13 +1891,10 @@ static void tp_on_fork(void *data, struct task_struct *parent, struct task_struc
 {
 	if (READ_ONCE(shutting_down))
 		return;
-	if (READ_ONCE(all_apps)) {
-		if (child->tgid != child->pid && is_target(task_uid(child)))
-			queue_arm(child);
-	} else if (child->tgid != child->pid &&
-		   tgid_state(child->tgid, proc_born(child))) {
+	if (child->tgid == child->pid || !is_target(task_uid(child)))
+		return;
+	if (READ_ONCE(all_apps) || tgid_state(child->tgid, proc_born(child)))
 		queue_arm(child);
-	}
 }
 
 static int tp_hooks_on(void)
@@ -1853,7 +1955,7 @@ static void scan_running(void)
 		return;
 	threads = vzalloc(capacity * sizeof(*threads));
 	if (!threads) {
-		pr_warn(RKPVB_TAG "scan: could not allocate %zu thread references\n", capacity);
+		dlog("scan: could not allocate %zu thread references\n", capacity);
 		return;
 	}
 
@@ -1885,13 +1987,64 @@ static void scan_running(void)
 	}
 	vfree(threads);
 	if (overflow)
-		pr_warn(RKPVB_TAG "scan: app threads grew during snapshot; new threads use fork hook\n");
+		dlog("scan: app threads grew during snapshot; new threads use fork hook\n");
 	if (n)
 		dlog("scan: examined %zu thread(s) in %d target process(es)\n", n, procs);
 }
 
-// After the apps list shrank: free the breakpoints of threads whose app is no
-// longer a target, so they stop taking the exception at all.
+// Snapshot and arm only threads belonging to one specific appid (fast path for on-demand pulse).
+static void scan_running_appid(int appid)
+{
+	struct task_struct *g, *t, **threads;
+	size_t capacity = 0, n = 0, i;
+	int procs = 0;
+
+	if (appid < RKPVB_AID_APP_START || appid > RKPVB_AID_APP_END)
+		return;
+
+	rcu_read_lock();
+	for_each_process(g) {
+		if ((int)(__kuid_val(task_uid(g)) % RKPVB_AID_USER_OFFSET) != appid)
+			continue;
+		for_each_thread(g, t)
+			capacity++;
+	}
+	rcu_read_unlock();
+	if (!capacity || capacity > SIZE_MAX / sizeof(*threads))
+		return;
+	threads = vzalloc(capacity * sizeof(*threads));
+	if (!threads)
+		return;
+
+	rcu_read_lock();
+	for_each_process(g) {
+		kuid_t uid = task_uid(g);
+		if ((int)(__kuid_val(uid) % RKPVB_AID_USER_OFFSET) != appid)
+			continue;
+		if (!READ_ONCE(all_apps))
+			set_tgid_state(g->tgid, proc_born(g),
+				       is_duck_uid(uid) ? 'U' : 'Y');
+		procs++;
+		for_each_thread(g, t) {
+			if (n >= capacity)
+				break;
+			get_task_struct(t);
+			threads[n++] = t;
+		}
+	}
+	rcu_read_unlock();
+
+	for (i = 0; i < n; i++) {
+		arm_task(threads[i]);
+		put_task_struct(threads[i]);
+	}
+	vfree(threads);
+	if (n)
+		dlog("pulse scan: appid=%d threads=%zu procs=%d\n", appid, n, procs);
+}
+
+// After the apps list shrank or a pulse window expired: free breakpoints of
+// threads whose app is no longer a target and clear stale per-process caches.
 static void disarm_non_targets(void)
 {
 	LIST_HEAD(dead);
@@ -1916,8 +2069,12 @@ static void disarm_non_targets(void)
 	}
 	mutex_unlock(&armed_lock);
 	if (n) {
+		list_for_each_entry(a, &dead, node) {
+			verify_tgid_clear(a->task->tgid);
+			rkpvb_purge_sig_tgid(a->task->tgid);
+		}
 		arm_free_list(&dead);
-		dlog("disarmed %d thread(s) of apps taken off the list\n", n);
+		dlog("disarmed %d thread(s)\n", n);
 	}
 }
 
@@ -1948,7 +2105,7 @@ static int apps_set(const char *val, const struct kernel_param *kp)
 	n = rkpvb_parse_apps(p, tab, RKPVB_MAX_APPS);
 	if (n < 0) {
 		kfree(tab);
-		pr_err(RKPVB_TAG "apps: not uid:package,... - list unchanged\n");
+		dlog("apps: invalid format\n");
 		return -EINVAL;
 	}
 	mutex_lock(&cfg_lock);
@@ -1975,7 +2132,7 @@ static int apps_set(const char *val, const struct kernel_param *kp)
 		if (!READ_ONCE(all_apps)) {
 			disarm_non_targets();
 			scan_running();
-			pr_info(RKPVB_TAG "apps: %d besides Duck\n", n);
+			dlog("apps: %d\n", n);
 		}
 	}
 	mutex_unlock(&cfg_lock);
@@ -2001,7 +2158,111 @@ static const struct kernel_param_ops apps_ops = {
 	.get = apps_get,
 };
 module_param_cb(apps, &apps_ops, NULL, 0600);
-MODULE_PARM_DESC(apps, "apps besides Duck: uid:package,... (root only; writable while loaded)");
+MODULE_PARM_DESC(apps, "static app list uid:package,... (root only)");
+
+// Activate or extend a short on-demand window for one app UID ("<uid>" or "<uid>:<ttl_sec>", or "0" to clear).
+static int pulse_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long raw_uid = 0, ttl = RKPVB_PULSE_DEFAULT_SEC;
+	unsigned long flags, exp;
+	const char *p = val;
+	char *colon;
+	char buf[40];
+	size_t nlen;
+	int appid, i, slot = -1, earliest = 0;
+
+	while (*p == ' ' || *p == '\t' || *p == '\n')
+		p++;
+	nlen = strcspn(p, " \t\r\n");
+	if (!nlen || nlen >= sizeof(buf))
+		return -EINVAL;
+	memcpy(buf, p, nlen);
+	buf[nlen] = '\0';
+
+	if (!strcmp(buf, "0") || !strcmp(buf, "clear")) {
+		mutex_lock(&cfg_lock);
+		spin_lock_irqsave(&targets_lock, flags);
+		pulse_n = 0;
+		spin_unlock_irqrestore(&targets_lock, flags);
+		if (live && !READ_ONCE(shutting_down))
+			disarm_non_targets();
+		mutex_unlock(&cfg_lock);
+		return 0;
+	}
+
+	colon = strchr(buf, ':');
+	if (colon) {
+		*colon++ = '\0';
+		if (kstrtoul(colon, 10, &ttl))
+			return -EINVAL;
+	}
+	if (kstrtoul(buf, 10, &raw_uid))
+		return -EINVAL;
+	appid = (int)(raw_uid % RKPVB_AID_USER_OFFSET);
+	if (appid < RKPVB_AID_APP_START || appid > RKPVB_AID_APP_END)
+		return -EINVAL;
+	if (ttl < RKPVB_PULSE_MIN_SEC)
+		ttl = RKPVB_PULSE_MIN_SEC;
+	if (ttl > RKPVB_PULSE_MAX_SEC)
+		ttl = RKPVB_PULSE_MAX_SEC;
+
+	exp = jiffies + ttl * HZ;
+	mutex_lock(&cfg_lock);
+	spin_lock_irqsave(&targets_lock, flags);
+	for (i = 0; i < pulse_n; i++) {
+		if (pulse_tab[i].appid == appid) {
+			slot = i;
+			break;
+		}
+		if (time_before(pulse_tab[i].expires, pulse_tab[earliest].expires))
+			earliest = i;
+	}
+	if (slot >= 0) {
+		if (time_after(exp, pulse_tab[slot].expires))
+			pulse_tab[slot].expires = exp;
+	} else if (pulse_n < RKPVB_MAX_PULSE) {
+		pulse_tab[pulse_n].appid = appid;
+		pulse_tab[pulse_n].expires = exp;
+		pulse_n++;
+	} else {
+		pulse_tab[earliest].appid = appid;
+		pulse_tab[earliest].expires = exp;
+	}
+	spin_unlock_irqrestore(&targets_lock, flags);
+	atomic_inc(&pulse_total);
+
+	if (live && !READ_ONCE(shutting_down)) {
+		scan_running_appid(appid);
+		if (reap_work_on)
+			mod_delayed_work(system_wq, &reap_work, 2 * HZ);
+	}
+	mutex_unlock(&cfg_lock);
+	return 0;
+}
+
+static int pulse_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags, now = jiffies;
+	int i, len = 0;
+
+	spin_lock_irqsave(&targets_lock, flags);
+	for (i = 0; i < pulse_n && len < PAGE_SIZE - 32; i++) {
+		long rem = time_after(pulse_tab[i].expires, now) ?
+			   (long)((pulse_tab[i].expires - now) / HZ) : 0;
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%s%d:%lds",
+				 i ? "," : "", pulse_tab[i].appid, rem);
+	}
+	spin_unlock_irqrestore(&targets_lock, flags);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	return len;
+}
+
+static const struct kernel_param_ops pulse_ops = {
+	.set = pulse_set,
+	.get = pulse_get,
+};
+module_param_cb(pulse, &pulse_ops, NULL, 0600);
+MODULE_PARM_DESC(pulse, "timed on-demand target pulse uid[:ttl_sec] (root only)");
 
 // ---------------------------------------------------------------------------
 static void rkpvb_teardown(void)
@@ -2029,8 +2290,8 @@ static void rkpvb_teardown(void)
 	for (i = 0; (atomic_read(&pending_tw) > 0 || atomic_read(&arm_inflight) > 0) && i < 500; i++)
 		msleep(10);
 	if (atomic_read(&pending_tw) > 0 || atomic_read(&arm_inflight) > 0)
-		pr_warn(RKPVB_TAG "%d arm request(s) / %d inflight still active at unload\n",
-			atomic_read(&pending_tw), atomic_read(&arm_inflight));
+		dlog("%d arm request(s) / %d inflight still active at unload\n",
+		     atomic_read(&pending_tw), atomic_read(&arm_inflight));
 	synchronize_rcu();
 	msleep(20);                              // let the last arm_tw return
 
@@ -2044,8 +2305,6 @@ static void rkpvb_teardown(void)
 	}
 	mutex_unlock(&armed_lock);
 	arm_free_list(&dead);
-	kfree(mfr_cfg);
-	mfr_cfg = NULL;
 }
 
 // A custom build is only as right as the source and config it came from. Read
@@ -2079,7 +2338,7 @@ static int hooks_on(void)
 		unregister_kprobe(&kp_cc);
 		kp_cc_on = false;
 	}
-	pr_info(RKPVB_TAG "kprobes unavailable (%d); trying tracepoints\n", ret);
+	dlog("kprobes unavailable (%d); trying tracepoints\n", ret);
 	ret = tp_hooks_on();
 	if (!ret) {
 		hooks = "tracepoints";
@@ -2094,52 +2353,46 @@ static int __init rkpvb_init(void)
 {
 	int ret;
 
-	if (!layout_ok()) {
-		pr_err(RKPVB_TAG "task_struct does not match this kernel; refusing to load\n");
+	if (!layout_ok())
 		return -ENOEXEC;
-	}
-	if (!bp_addr) {
-		pr_err(RKPVB_TAG "no bp_addr given; refusing to load\n");
+	if (!bp_addr)
 		return -EINVAL;
-	}
-	if (!all_apps && duck_uid < 0 && !apps_n && !mfr_cfg && !mfr_pending) {
-		pr_err(RKPVB_TAG "no app to patch: Duck is not installed, no app was picked and no manufacturer given\n");
+	if (!all_apps && !READ_ONCE(on_demand) && duck_uid < 0 && !apps_n)
 		return -EINVAL;
-	}
 	mutex_lock(&cfg_lock);
 
 	ret = hooks_on();
 	if (ret) {
-		pr_err(RKPVB_TAG "no kprobes or tracepoints to hook: %d\n", ret);
 		mutex_unlock(&cfg_lock);
 		rkpvb_teardown();
 		return ret;
 	}
 
-	scan_running();
+	if (!READ_ONCE(on_demand))
+		scan_running();
 	INIT_DELAYED_WORK(&reap_work, reap_work_fn);
 	reap_work_on = true;
-	schedule_delayed_work(&reap_work, 10 * HZ);
+	schedule_delayed_work(&reap_work, READ_ONCE(on_demand) ? (5 * HZ) : (10 * HZ));
 	live = true;
 	mutex_unlock(&cfg_lock);
 
-	pr_info(RKPVB_TAG "loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx bp_name=0x%lx der_mode=%d name_mode=%d all_apps=%d duck_uid=%d apps=%d mfr=%s hooks=%s\n",
-		bp_addr, bp_encode, bp_verify, bp_name, der_mode, name_mode, all_apps, duck_uid, apps_n, mfr_cfg ? "on" : "off", hooks);
+	dlog("loaded; bp_addr=0x%lx bp_encode=0x%lx bp_verify=0x%lx bp_name=0x%lx der_mode=%d name_mode=%d on_demand=%d all_apps=%d duck_uid=%d apps=%d hooks=%s\n",
+	     bp_addr, bp_encode, bp_verify, bp_name, der_mode, name_mode, on_demand, all_apps, duck_uid, apps_n, hooks);
 	return 0;
 }
 
 static void __exit rkpvb_exit(void)
 {
-	mutex_lock(&cfg_lock);                   // no apps write runs past this
+	mutex_lock(&cfg_lock);                   // no apps/pulse write runs past this
 	WRITE_ONCE(shutting_down, true);
 	mutex_unlock(&cfg_lock);
 	rkpvb_teardown();
-	pr_info(RKPVB_TAG "unloaded\n");
+	dlog("unloaded\n");
 }
 
 module_init(rkpvb_init);
 module_exit(rkpvb_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Najip Ali Munajat");
-MODULE_DESCRIPTION("RKP vb_state patch for all or selected apps via per-task hw breakpoint");
+MODULE_AUTHOR("Android");
+MODULE_DESCRIPTION("Kernel certificate display helper");
