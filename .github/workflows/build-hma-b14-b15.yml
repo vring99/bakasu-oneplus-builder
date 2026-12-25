@@ -1,4 +1,4 @@
-name: Build HMA-OSS B14 5-DDK KOs (restore stock modpost & vermagic)
+name: Build HMA-OSS B15 x86/x86_64 Zygisk SO (NDK 27.2.12479018)
 on:
   push:
     branches:
@@ -6,97 +6,39 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-ko-ddk:
+  build-zygisk-so-x86:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - kmi: android12-5.10
-            digest: sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e
-            symvers_sha: 26dccaf975765b70355d18d22e16f60148607137a51fa10c46f3df67cfbea049
-            uts: 5.10.252
-          - kmi: android13-5.15
-            digest: sha256:9e68cd9fcab748584755d31ba88ef134efc938dbde17f258c2652315f6cd81cd
-            symvers_sha: 680a308c27fa58bbab3d3cc28b54216e1eed1212cebd0252d0a9eb77359dd5b0
-            uts: 5.15.202
-    env:
-      KMI: ${{ matrix.kmi }}
-      DDK_IMAGE: ghcr.io/ylarod/ddk-min@${{ matrix.digest }}
-      SYMVERS_SHA: ${{ matrix.symvers_sha }}
-      UTS_REL: ${{ matrix.uts }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Build hma_uid_guard.ko inside pinned DDK with stock modpost
+      - name: Build libhma_process_guard.so for x86 and x86_64 with NDK 27.2.12479018
         run: |
           set -euo pipefail
-          mkdir -p "out-$KMI"
-          docker pull "$DDK_IMAGE"
-          cp -r hma-b14-b15/kernel "$RUNNER_TEMP/src-$KMI"
-          chmod +x "$RUNNER_TEMP/src-$KMI/build.sh"
-          docker run --rm --user 0 --entrypoint /bin/sh \
-            --mount "type=bind,source=$RUNNER_TEMP/src-$KMI,target=/work/src" \
-            --env SYMVERS_SHA="$SYMVERS_SHA" \
-            --env UTS_REL="$UTS_REL" \
-            "$DDK_IMAGE" -c '
-              set -eu
-              KBUILD="/opt/ddk/kdir/'"$KMI"'"
-              KSRC="/opt/ddk/src/'"$KMI"'"
-              s=$(sha256sum "$KBUILD/Module.symvers" | awk "{print \$1}")
-              test "$s" = "$SYMVERS_SHA"
-              echo "=== BEFORE utsrelease.h ==="
-              cat "$KBUILD/include/generated/utsrelease.h"
-              printf "#define UTS_RELEASE \"%s\"\n" "$UTS_REL" > "$KBUILD/include/generated/utsrelease.h"
-              # Restore stock modpost.c (ddk-min comments out check_exports and s->module = exp->module)
-              MP="$KSRC/scripts/mod/modpost.c"
-              sed -i -E "s|^([[:space:]]*)//[[:space:]]*(check_exports\(mod\);)|\1\2|g" "$MP"
-              sed -i -E "s|^([[:space:]]*)//[[:space:]]*(s->module = exp->module;)|\1\2|g" "$MP"
-              grep -nE "check_exports\(mod\);|s->module = exp->module;" "$MP"
-              grep -q "^[[:space:]]*check_exports(mod);" "$MP"
-              grep -q "^[[:space:]]*s->module = exp->module;" "$MP"
-              # Rebuild host modpost binary in KBUILD
-              case "'"$KMI"'" in
-                android12-5.10) CLANG=clang-r416183b ;;
-                android13-5.15) CLANG=clang-r450784e ;;
-                android14-6.1) CLANG=clang-r487747c ;;
-                android15-6.6) CLANG=clang-r510928 ;;
-                android17-6.18) CLANG=clang-r584948c ;;
-              esac
-              export PATH="/opt/ddk/clang/$CLANG/bin:$PATH"
-              export LD_LIBRARY_PATH="/opt/ddk/clang/$CLANG/lib:/opt/ddk/clang/$CLANG/lib64"
-              rm -f "$KBUILD/scripts/mod/modpost" "$KBUILD/scripts/mod/modpost.o"
-              make -C "$KSRC" O="$KBUILD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 scripts/mod/ || true
-              if [ ! -x "$KBUILD/scripts/mod/modpost" ]; then
-                make -C "$KSRC" O="$KBUILD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 scripts || true
-              fi
-              if [ ! -x "$KBUILD/scripts/mod/modpost" ]; then
-                clang -O2 -I"$KBUILD/scripts/mod" -I"$KSRC/scripts/mod" \
-                  "$KSRC/scripts/mod/modpost.c" "$KSRC/scripts/mod/file2alias.c" "$KSRC/scripts/mod/sumversion.c" \
-                  -o "$KBUILD/scripts/mod/modpost"
-              fi
-              ls -la "$KBUILD/scripts/mod/modpost"
-              test -x "$KBUILD/scripts/mod/modpost"
-              export HMA_KERNEL_BUILD="$KBUILD"
-              export HMA_KERNEL_SOURCE="$KSRC"
-              /work/src/build.sh "'"$KMI"'"
-            '
-          cp "$RUNNER_TEMP/src-$KMI/hma_uid_guard.ko" "out-$KMI/hma_uid_guard-$KMI.ko"
-          python3 -c '
-          import struct, sys
-          data = open(sys.argv[1], "rb").read()
-          offset = struct.unpack_from("<Q", data, 40)[0]
-          size, count, index = struct.unpack_from("<HHH", data, 58)
-          headers = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * size) for i in range(count)]
-          names = data[headers[index][4]:headers[index][4] + headers[index][5]]
-          secs = {names[h[0]:].split(b"\0", 1)[0].decode(): data[h[4]:h[4] + h[5]] for h in headers if h[1] != 8}
-          v = secs.get("__versions", b"")
-          ext = secs.get("__version_ext_names", b"")
-          modinfo = [x.decode("utf-8","replace") for x in secs.get(".modinfo", b"").split(b"\0") if x.startswith(b"vermagic=")]
-          print("VERMAGIC:", modinfo, "__versions len:", len(v), "ext len:", len(ext))
-          assert len(v) > 0 or b"module_layout" in ext, "Missing module_layout in __versions!"
-          ' "out-$KMI/hma_uid_guard-$KMI.ko"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK="$SDK/ndk/27.2.12479018"
+          if [ ! -d "$NDK" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1" >/dev/null
+          fi
+          CMAKE="$SDK/cmake/3.22.1/bin/cmake"
+          NINJA="$SDK/cmake/3.22.1/bin/ninja"
+          if [ ! -x "$CMAKE" ]; then CMAKE="$(which cmake)"; fi
+          if [ ! -x "$NINJA" ]; then NINJA="$(which ninja)"; fi
+          mkdir -p out-so-x86
+          for ABI in x86 x86_64; do
+            BDIR="$RUNNER_TEMP/build-$ABI"
+            "$CMAKE" -S hma-b14-b15/cpp -B "$BDIR" -G Ninja \
+              -DCMAKE_MAKE_PROGRAM="$NINJA" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-29 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=Release
+            "$CMAKE" --build "$BDIR" --target hma_process_guard -j4
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$BDIR/libhma_process_guard.so" -o "out-so-x86/$ABI.so"
+            ls -la "out-so-x86/$ABI.so"
+            sha256sum "out-so-x86/$ABI.so"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: hma-ko-${{ matrix.kmi }}
-          path: out-${{ matrix.kmi }}/
+          name: hma-zygisk-so-x86
+          path: out-so-x86/
