@@ -1,4 +1,4 @@
-name: Build HMA-OSS B14 5-DDK KOs (exact Module.symvers & vermagic)
+name: Build HMA-OSS B14 5-DDK KOs (restore stock modpost & vermagic)
 on:
   push:
     branches:
@@ -16,25 +16,31 @@ jobs:
           - kmi: android12-5.10
             digest: sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e
             symvers_sha: 26dccaf975765b70355d18d22e16f60148607137a51fa10c46f3df67cfbea049
+            uts: 5.10.252
           - kmi: android13-5.15
-            digest: sha256:9e68cd9fcab748584755d31ba88ef134efc938dbde17f258c2652315f6cd81cd
+            digest: sha256:9e68cd9fcab748584755d18d22e16f60148607134efc938dbde17f258c2652315f6cd81cd
             symvers_sha: 680a308c27fa58bbab3d3cc28b54216e1eed1212cebd0252d0a9eb77359dd5b0
+            uts: 5.15.202
           - kmi: android14-6.1
             digest: sha256:1dd6ac340b627a90a4031d6d0df6b129d8cc949b139fb56032c898f023d3d5d3
             symvers_sha: 5e4c2c3a22a455afd5e4c6ca74e5270d64e25b7af115e779d40c5cf4bff105ee
+            uts: 6.1.166
           - kmi: android15-6.6
             digest: sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2
             symvers_sha: 381a22cec8cf7cdc8097621d5313ef246ae6a5a0fb3c54c214ab40d15765e848
+            uts: 6.6.127-4k
           - kmi: android17-6.18
             digest: sha256:fb8b66200bf402cf65a751060fc1aa29524b9fa8840feef16c7b196a4f3f0e6e
             symvers_sha: c204a966adb63683a07c684836140e4027597edb8ca72d835cab887ed0438395
+            uts: 6.18.32-4k
     env:
       KMI: ${{ matrix.kmi }}
       DDK_IMAGE: ghcr.io/ylarod/ddk-min@${{ matrix.digest }}
       SYMVERS_SHA: ${{ matrix.symvers_sha }}
+      UTS_REL: ${{ matrix.uts }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build hma_uid_guard.ko inside pinned DDK
+      - name: Build hma_uid_guard.ko inside pinned DDK with stock modpost
         run: |
           set -euo pipefail
           mkdir -p "out-$KMI"
@@ -44,21 +50,41 @@ jobs:
           docker run --rm --user 0 --entrypoint /bin/sh \
             --mount "type=bind,source=$RUNNER_TEMP/src-$KMI,target=/work/src" \
             --env SYMVERS_SHA="$SYMVERS_SHA" \
+            --env UTS_REL="$UTS_REL" \
             "$DDK_IMAGE" -c '
               set -eu
-              env | sort
-              KBUILD=""
-              for f in $(find / -maxdepth 6 -name Module.symvers 2>/dev/null); do
-                s=$(sha256sum "$f" | awk "{print \$1}")
-                echo "CANDIDATE $f sha=$s"
-                if [ "$s" = "$SYMVERS_SHA" ]; then
-                  KBUILD=$(dirname "$f")
-                  break
-                fi
-              done
-              test -n "$KBUILD"
-              echo "MATCHED KBUILD=$KBUILD"
-              ls -la "$KBUILD" | head -n 30
+              KBUILD="/opt/ddk/kdir/'"$KMI"'"
+              KSRC="/opt/ddk/src/'"$KMI"'"
+              s=$(sha256sum "$KBUILD/Module.symvers" | awk "{print \$1}")
+              test "$s" = "$SYMVERS_SHA"
+              echo "=== BEFORE utsrelease.h ==="
+              cat "$KBUILD/include/generated/utsrelease.h"
+              printf "#define UTS_RELEASE \"%s\"\n" "$UTS_REL" > "$KBUILD/include/generated/utsrelease.h"
+              # Restore stock modpost.c if ddk-min patched out CRC/export checks
+              MP="$KSRC/scripts/mod/modpost.c"
+              echo "=== MODPOST CHECK ==="
+              grep -nE "check_exports|exp->module|s->module|add_versions|modversions" "$MP" | head -n 30 || true
+              # Check if ddk-min replaced modpost binary or patched modpost.c / Makefile.modpost
+              grep -nE "KBUILD_MODPOST_WARN|modpost" "$KSRC/scripts/Makefile.modpost" | head -n 20 || true
+              # Restore commented check_exports/s->module if present
+              sed -i -E "s|^([[:space:]]*)//[[:space:]]*(check_exports\(mod\);)|\1\2|g" "$MP"
+              sed -i -E "s|^([[:space:]]*)//[[:space:]]*(s->module = exp->module;)|\1\2|g" "$MP"
+              # Also check if add_versions was skipped in modpost.c
+              grep -n -C 5 "add_versions(" "$MP" | head -n 30 || true
+              # Rebuild host modpost in KBUILD
+              case "'"$KMI"'" in
+                android12-5.10) CLANG=clang-r416183b ;;
+                android13-5.15) CLANG=clang-r450784e ;;
+                android14-6.1) CLANG=clang-r487747c ;;
+                android15-6.6) CLANG=clang-r510928 ;;
+                android17-6.18) CLANG=clang-r584948c ;;
+              esac
+              export PATH="/opt/ddk/clang/$CLANG/bin:$PATH"
+              export LD_LIBRARY_PATH="/opt/ddk/clang/$CLANG/lib:/opt/ddk/clang/$CLANG/lib64"
+              # Rebuild scripts/mod/modpost directly with host cc/clang
+              if [ -f "$KBUILD/scripts/mod/modpost" ]; then
+                make -C "$KSRC" O="$KBUILD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 scripts/mod/modpost || true
+              fi
               export HMA_KERNEL_BUILD="$KBUILD"
               /work/src/build.sh "'"$KMI"'"
             '
