@@ -279,11 +279,17 @@ static bool shutting_down;
 struct rkpvb_pulse_slot {
 	int appid;
 	unsigned long expires;
+	pid_t alt_tgid;
+	unsigned long alt_bp_addr;
+	unsigned long alt_bp_encode;
+	unsigned long alt_bp_verify;
+	int alt_der_mode;
 };
 
 struct rkpvb_verify_tgid {
 	pid_t tgid;
 	u64 born;
+	unsigned long verify_addr;
 };
 
 static struct vb_app apps_tab[RKPVB_MAX_APPS];
@@ -309,16 +315,33 @@ static bool pulse_active_locked(int appid)
 	return false;
 }
 
-// Check whether (tgid, born) already needs lazy bp_verify armed.
-static bool verify_tgid_needed(pid_t tgid, u64 born)
+// Look up optional per-process secondary Conscrypt entry points for (uid, tgid).
+static bool pulse_lookup_alt(kuid_t uid, pid_t tgid,
+			     unsigned long *alt_addr, unsigned long *alt_enc,
+			     unsigned long *alt_ver, int *alt_dmode)
 {
-	unsigned long flags;
-	int i;
+	int appid = (int)(__kuid_val(uid) % RKPVB_AID_USER_OFFSET), i;
+	unsigned long flags, now = jiffies;
 	bool found = false;
 
+	if (alt_addr) *alt_addr = 0;
+	if (alt_enc) *alt_enc = 0;
+	if (alt_ver) *alt_ver = 0;
+	if (alt_dmode) *alt_dmode = 0;
+
+	if (appid < RKPVB_AID_APP_START || appid > RKPVB_AID_APP_END || tgid <= 0)
+		return false;
+
 	spin_lock_irqsave(&targets_lock, flags);
-	for (i = 0; i < verify_tgids_n; i++) {
-		if (verify_tgids[i].tgid == tgid && verify_tgids[i].born == born) {
+	for (i = 0; i < pulse_n; i++) {
+		if (pulse_tab[i].appid == appid &&
+		    pulse_tab[i].alt_tgid == tgid &&
+		    pulse_tab[i].alt_bp_addr &&
+		    time_before(now, pulse_tab[i].expires)) {
+			if (alt_addr) *alt_addr = pulse_tab[i].alt_bp_addr;
+			if (alt_enc) *alt_enc = pulse_tab[i].alt_bp_encode;
+			if (alt_ver) *alt_ver = pulse_tab[i].alt_bp_verify;
+			if (alt_dmode) *alt_dmode = pulse_tab[i].alt_der_mode;
 			found = true;
 			break;
 		}
@@ -327,15 +350,34 @@ static bool verify_tgid_needed(pid_t tgid, u64 born)
 	return found;
 }
 
-// Record (tgid, born) as requiring lazy bp_verify; returns true if newly added.
-static bool verify_tgid_mark(pid_t tgid, u64 born)
+// Collect any lazy verify entry addresses already marked for (tgid, born).
+static int verify_tgid_addrs(pid_t tgid, u64 born, unsigned long *out, int cap)
+{
+	unsigned long flags;
+	int i, n = 0;
+
+	spin_lock_irqsave(&targets_lock, flags);
+	for (i = 0; i < verify_tgids_n && n < cap; i++) {
+		if (verify_tgids[i].tgid == tgid && verify_tgids[i].born == born &&
+		    verify_tgids[i].verify_addr)
+			out[n++] = verify_tgids[i].verify_addr;
+	}
+	spin_unlock_irqrestore(&targets_lock, flags);
+	return n;
+}
+
+// Record (tgid, born, verify_addr) as requiring lazy verify arming; returns true if newly added.
+static bool verify_tgid_mark(pid_t tgid, u64 born, unsigned long verify_addr)
 {
 	unsigned long flags;
 	int i;
 
+	if (!verify_addr)
+		return false;
 	spin_lock_irqsave(&targets_lock, flags);
 	for (i = 0; i < verify_tgids_n; i++) {
-		if (verify_tgids[i].tgid == tgid && verify_tgids[i].born == born) {
+		if (verify_tgids[i].tgid == tgid && verify_tgids[i].born == born &&
+		    verify_tgids[i].verify_addr == verify_addr) {
 			spin_unlock_irqrestore(&targets_lock, flags);
 			return false;
 		}
@@ -343,12 +385,14 @@ static bool verify_tgid_mark(pid_t tgid, u64 born)
 	if (verify_tgids_n < RKPVB_MAX_VERIFY_TGIDS) {
 		verify_tgids[verify_tgids_n].tgid = tgid;
 		verify_tgids[verify_tgids_n].born = born;
+		verify_tgids[verify_tgids_n].verify_addr = verify_addr;
 		verify_tgids_n++;
 	} else {
 		memmove(&verify_tgids[0], &verify_tgids[1],
 			sizeof(verify_tgids[0]) * (RKPVB_MAX_VERIFY_TGIDS - 1));
 		verify_tgids[RKPVB_MAX_VERIFY_TGIDS - 1].tgid = tgid;
 		verify_tgids[RKPVB_MAX_VERIFY_TGIDS - 1].born = born;
+		verify_tgids[RKPVB_MAX_VERIFY_TGIDS - 1].verify_addr = verify_addr;
 	}
 	spin_unlock_irqrestore(&targets_lock, flags);
 	return true;
@@ -739,7 +783,7 @@ static bool rkpvb_queue_deferred_poke(unsigned long data_addr, const void *data_
 				      unsigned int data_len, unsigned long len_addr,
 				      int len_val, unsigned long cache_addr,
 				      unsigned int cache_len, bool inc_der);
-static void rkpvb_queue_arm_verify(struct task_struct *task);
+static void rkpvb_queue_arm_verify(struct task_struct *task, unsigned long verify_addr);
 
 // Rewrite only the current eligible app's parsed extension buffer on a breakpoint hit.
 static void rkpvb_patch_hit(struct pt_regs *regs, struct hit_info *hi)
@@ -969,14 +1013,10 @@ static bool rkpvb_signature_recorded(u64 fp, unsigned int len,
 	return found;
 }
 
-// i2d_X509 entry: x0 is X509*. Supports both classic cert_info layout (der_mode=1,
+// i2d_X509 entry: x0 is X509*. Supports both classic cert_info layout (mode=1,
 // Android 12-16 BoringSSL ASN1_ENCODING {enc, len, CRYPTO_BUFFER *buf}) and flat
-// CRYPTO_BUFFER layout (der_mode=2, Android 17+).
-// Edits CBOR fields in place (vb_state -> green + optional map[3] removal) without
-// stripping the RKP extension, records the original signed TBS for EVP_DigestVerify,
-// and detaches the cached TBS by zeroing ASN1_ENCODING/cached_buf so BoringSSL
-// re-marshals consistent DER lengths without corrupting CRYPTO_BUFFER_free().
-static void rkpvb_encode_hit(struct pt_regs *regs)
+// CRYPTO_BUFFER layout (mode=2, Android 17+), for either system or per-process BoringSSL.
+static void rkpvb_encode_hit_with(struct pt_regs *regs, int mode, unsigned long ver_addr)
 {
 	unsigned long x509 = regs->regs[0];
 	unsigned long cinf = 0, sig_asn1 = 0, exts = 0, items = 0, ext, obj, oid_data = 0, os = 0;
@@ -989,11 +1029,11 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 	unsigned long flags;
 	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen;
 
-	if (!x509 || (der_mode != 1 && der_mode != 2) ||
+	if (!x509 || (mode != 1 && mode != 2) ||
 	    is_duck_current() || !rkpvb_current_eligible())
 		return;
 
-	if (der_mode == 1) {
+	if (mode == 1) {
 		if (peek_user(&cinf, x509 + 0x00, sizeof(cinf)) || !cinf)
 			return;
 		if (peek_user(&sig_asn1, x509 + 0x10, sizeof(sig_asn1)) || !sig_asn1)
@@ -1046,7 +1086,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		// (24 bytes at cinf+0x50); len==0 means uncached/modified and buf may be non-NULL.
 		tbs_data = 0;
 		tbs_len = 0;
-		if (der_mode == 1) {
+		if (mode == 1) {
 			unsigned long enc_ptr = 0, enc_len = 0;
 			unsigned char first_b = 0;
 			if (!peek_user(&enc_ptr, cinf + 0x50, sizeof(enc_ptr)) &&
@@ -1100,8 +1140,8 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 
 		if (tbs_data && tbs_len > 32 && tbs_len <= RKPVB_DER_TBS_MAX) {
 			rkpvb_record_signature(sig_asn1, tbs_data, (unsigned int)tbs_len);
-			if (bp_verify && verify_tgid_mark(current->tgid, proc_born(current)))
-				rkpvb_queue_arm_verify(current);
+			if (ver_addr && verify_tgid_mark(current->tgid, proc_born(current), ver_addr))
+				rkpvb_queue_arm_verify(current, ver_addr);
 		}
 
 		{
@@ -1109,7 +1149,7 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 			unsigned int cache_len = 0;
 			unsigned long enc_zero[3] = { 0, 0, 0 };
 
-			if (der_mode == 1) {
+			if (mode == 1) {
 				cache_addr = cinf + 0x50;
 				cache_len = (unsigned int)sizeof(enc_zero);
 			} else if (cached_buf) {
@@ -1137,15 +1177,15 @@ static void rkpvb_encode_hit(struct pt_regs *regs)
 		atomic_inc(&patched_count);
 		atomic_inc(&rkpvb_der_displayed);
 		dlog("i2d_X509 mode=%d re-encoded RKP pid=%d tid=%d comm=%s x0=%lx x1=%lx len=%d->%d tbs=%lu\n",
-		     der_mode, current->tgid, current->pid, current->comm, x509, (unsigned long)regs->regs[1],
+		     mode, current->tgid, current->pid, current->comm, x509, (unsigned long)regs->regs[1],
 		     st.length, newlen, tbs_len);
 		return;
 	}
 }
 
 // EVP_DigestVerify entry: x1=sig, x2=sig_len, x3=tbs, x4=tbs_len.
-// Works uniformly across Android 12-17 without modifying any userspace X509 struct.
-static void rkpvb_verify_hit(struct pt_regs *regs)
+// Works uniformly across Android 12-17 and secondary BoringSSL instances.
+static void rkpvb_verify_hit_with(struct pt_regs *regs, int mode)
 {
 	unsigned long sig = regs->regs[1], sig_len = regs->regs[2];
 	unsigned long tbs = regs->regs[3], ulen = regs->regs[4];
@@ -1154,7 +1194,7 @@ static void rkpvb_verify_hit(struct pt_regs *regs)
 	u64 fp;
 	unsigned char first_byte = 0;
 
-	if (!sig || !tbs || !der_mode || is_duck_current() || !rkpvb_current_eligible())
+	if (!sig || !tbs || !mode || is_duck_current() || !rkpvb_current_eligible())
 		return;
 	if (sig_len == 0 || sig_len > 1024 || ulen < 32 || ulen > RKPVB_DER_TBS_MAX)
 		return;
@@ -1307,13 +1347,15 @@ static void rkpvb_name_hit(struct pt_regs *regs)
 	     name_mode, current->tgid, current->pid, cn_len);
 }
 
+// Dispatch hardware breakpoint hits across primary and per-process secondary Conscrypt entries.
 static void rkpvb_bp_handler(struct perf_event *bp,
 			     struct perf_sample_data *data,
 			     struct pt_regs *regs)
 {
 	struct hit_info hi = { 0 };
+	unsigned long pc = regs->pc;
 
-	if (regs->pc == READ_ONCE(bp_addr)) {
+	if (pc == READ_ONCE(bp_addr)) {
 		rkpvb_patch_hit(regs, &hi);              // never changes control flow
 		if (hi.result == HIT_GREEN || hi.result == HIT_KEY8_HIDDEN)
 			atomic_inc(&patched_count);
@@ -1322,24 +1364,44 @@ static void rkpvb_bp_handler(struct perf_event *bp,
 			pr_info(RKPVB_TAG "hit pid=%d tid=%d x0=%lx len=%d head=%*phN: %s\n",
 				current->tgid, current->pid, hi.ptr, hi.len, hi.nhead, hi.head,
 				hit_name[hi.result]);
-	} else if (bp_encode && regs->pc == READ_ONCE(bp_encode)) {
-		rkpvb_encode_hit(regs);
-	} else if (bp_verify && regs->pc == READ_ONCE(bp_verify)) {
-		rkpvb_verify_hit(regs);
-	} else if (bp_name && regs->pc == READ_ONCE(bp_name)) {
+	} else if (bp_encode && pc == READ_ONCE(bp_encode)) {
+		rkpvb_encode_hit_with(regs, der_mode, bp_verify);
+	} else if (bp_verify && pc == READ_ONCE(bp_verify)) {
+		rkpvb_verify_hit_with(regs, der_mode);
+	} else if (bp_name && pc == READ_ONCE(bp_name)) {
 		rkpvb_name_hit(regs);
+	} else {
+		unsigned long alt_addr = 0, alt_enc = 0, alt_ver = 0;
+		int alt_dmode = 0;
+
+		if (pulse_lookup_alt(current_uid(), current->tgid,
+				     &alt_addr, &alt_enc, &alt_ver, &alt_dmode)) {
+			if (pc == alt_addr) {
+				rkpvb_patch_hit(regs, &hi);
+				if (hi.result == HIT_GREEN || hi.result == HIT_KEY8_HIDDEN)
+					atomic_inc(&patched_count);
+				if (debug && __ratelimit(&hit_rs))
+					pr_info(RKPVB_TAG "hit-alt pid=%d tid=%d x0=%lx len=%d head=%*phN: %s\n",
+						current->tgid, current->pid, hi.ptr, hi.len,
+						hi.nhead, hi.head, hit_name[hi.result]);
+			} else if (alt_enc && pc == alt_enc) {
+				rkpvb_encode_hit_with(regs, alt_dmode, alt_ver);
+			} else if (alt_ver && pc == alt_ver) {
+				rkpvb_verify_hit_with(regs, alt_dmode);
+			}
+		}
 	}
 	rkpvb_step_over(regs);                   // always: move the thread on
 }
 
 // ---- arming / freeing (process context: lock-free bp register/unregister) -
-#define RKPVB_BP_MAX 3
+#define RKPVB_BP_MAX 6
 struct armed {
 	struct list_head node;
 	struct hlist_node hash_node;
 	struct perf_event *bps[RKPVB_BP_MAX];
+	unsigned long bp_addrs[RKPVB_BP_MAX];
 	unsigned int nbps;
-	bool has_verify;
 	bool installing;
 	bool cancel;
 	struct task_struct *task;
@@ -1574,27 +1636,96 @@ static const struct kernel_param_ops stats_ops = {
 module_param_cb(stats, &stats_ops, NULL, 0400);
 MODULE_PARM_DESC(stats, "runtime counters (root only)");
 
+// Append addr to a deduplicated local address list up to limit slots.
+static void add_bp_unique(unsigned long *addrs, unsigned int *n, unsigned int limit,
+			  unsigned long addr)
+{
+	unsigned int i;
+
+	if (!addr || *n >= limit)
+		return;
+	for (i = 0; i < *n; i++) {
+		if (addrs[i] == addr)
+			return;
+	}
+	addrs[(*n)++] = addr;
+}
+
+// Check whether an armed thread already owns a breakpoint at addr (armed_lock held).
+static bool armed_has_addr_locked(const struct armed *a, unsigned long addr)
+{
+	unsigned int i;
+
+	for (i = 0; i < a->nbps; i++) {
+		if (a->bp_addrs[i] == addr)
+			return true;
+	}
+	return false;
+}
+
 // Install the per-task breakpoint set outside armed_lock so bursts of new app
 // threads arm concurrently without serializing on a single global mutex.
-// Slot 2 (bp_verify) is armed lazily only after this process edits a DER cert.
+// Supports optional per-process secondary Conscrypt entries bounded by CPU BRP slots.
 static void arm_task(struct task_struct *task)
 {
 	struct perf_event_attr attr;
 	struct armed *a;
 	struct perf_event *bp, *local_bps[RKPVB_BP_MAX];
-	unsigned long addrs[RKPVB_BP_MAX];
-	unsigned int i, nbps = 0;
+	unsigned long addrs[RKPVB_BP_MAX], local_addrs[RKPVB_BP_MAX];
+	unsigned long ver_addrs[2];
+	unsigned long alt_addr = 0, alt_enc = 0, alt_ver = 0;
+	unsigned int i, nwant = 0, nbps = 0, max_slots, base_limit;
+	int alt_dmode = 0, nver, v;
 	u64 t0, dt_us, prev_max;
-	bool failed = false, cancelled = false, want_verify = false;
+	bool failed = false, cancelled = false, has_alt = false, added_verify = false;
+	kuid_t tuid;
 
-	if (READ_ONCE(shutting_down) || !bp_addr || !is_target(task_uid(task)))
+	if (READ_ONCE(shutting_down) || !bp_addr)
+		return;
+	tuid = task_uid(task);
+	if (!is_target(tuid))
 		return;
 
-	addrs[0] = bp_addr;
-	addrs[1] = is_duck_uid(task_uid(task)) ? bp_name : bp_encode;
-	want_verify = !is_duck_uid(task_uid(task)) && bp_verify &&
-		      verify_tgid_needed(task->tgid, proc_born(task));
-	addrs[2] = want_verify ? bp_verify : 0;
+	max_slots = (unsigned int)brps_here();
+	if (max_slots > RKPVB_BP_MAX)
+		max_slots = RKPVB_BP_MAX;
+	if (max_slots < 2)
+		max_slots = 2;
+
+	if (!is_duck_uid(tuid))
+		has_alt = pulse_lookup_alt(tuid, task->tgid,
+					   &alt_addr, &alt_enc, &alt_ver, &alt_dmode);
+
+	// Leave at least one hardware slot free for lazy verify arming when >= 3 slots exist.
+	base_limit = (max_slots >= 3) ? (max_slots - 1) : max_slots;
+	if (has_alt) {
+		if (max_slots >= 5) {
+			add_bp_unique(addrs, &nwant, base_limit, bp_addr);
+			add_bp_unique(addrs, &nwant, base_limit, bp_encode);
+			add_bp_unique(addrs, &nwant, base_limit, alt_addr);
+			add_bp_unique(addrs, &nwant, base_limit, alt_enc);
+		} else {
+			add_bp_unique(addrs, &nwant, base_limit, alt_addr);
+			add_bp_unique(addrs, &nwant, base_limit, alt_enc);
+			add_bp_unique(addrs, &nwant, base_limit, bp_addr);
+		}
+	} else {
+		add_bp_unique(addrs, &nwant, base_limit, bp_addr);
+		add_bp_unique(addrs, &nwant, base_limit,
+			      is_duck_uid(tuid) ? bp_name : bp_encode);
+	}
+
+	if (!is_duck_uid(tuid)) {
+		nver = verify_tgid_addrs(task->tgid, proc_born(task), ver_addrs, 2);
+		for (v = 0; v < nver; v++) {
+			unsigned int before = nwant;
+			add_bp_unique(addrs, &nwant, max_slots, ver_addrs[v]);
+			if (nwant > before)
+				added_verify = true;
+		}
+	}
+	if (!nwant)
+		return;
 
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
@@ -1613,7 +1744,6 @@ static void arm_task(struct task_struct *task)
 	a->task = task;
 	a->installing = true;
 	a->cancel = false;
-	a->has_verify = false;
 	a->nbps = 0;
 	list_add(&a->node, &armed_list);
 	hash_add(armed_hash, &a->hash_node, (unsigned long)task);
@@ -1621,21 +1751,21 @@ static void arm_task(struct task_struct *task)
 	mutex_unlock(&armed_lock);
 
 	t0 = ktime_get_ns();
-	for (i = 0; i < RKPVB_BP_MAX; i++) {
-		if (!addrs[i])
-			continue;
+	for (i = 0; i < nwant; i++) {
 		hw_breakpoint_init(&attr);
 		attr.bp_addr = addrs[i];
 		attr.bp_len = HW_BREAKPOINT_LEN_4;
 		attr.bp_type = HW_BREAKPOINT_X;
 		bp = register_user_hw_breakpoint(&attr, rkpvb_bp_handler, NULL, task);
 		if (IS_ERR_OR_NULL(bp)) {            // NULL: kernel built without hw breakpoints
-			dlog("register bp %u on tid=%d failed: %ld\n",
-			     i, task->pid, PTR_ERR(bp));
+			dlog("register bp %u (0x%lx) on tid=%d failed: %ld\n",
+			     i, addrs[i], task->pid, PTR_ERR(bp));
 			failed = true;
 			break;
 		}
-		local_bps[nbps++] = bp;
+		local_bps[nbps] = bp;
+		local_addrs[nbps] = addrs[i];
+		nbps++;
 	}
 	dt_us = (ktime_get_ns() - t0) >> 10;
 	prev_max = (u64)atomic64_read(&arm_max_us);
@@ -1664,10 +1794,11 @@ static void arm_task(struct task_struct *task)
 		atomic_dec(&armed_now);
 		cancelled = true;
 	} else {
-		for (i = 0; i < nbps; i++)
+		for (i = 0; i < nbps; i++) {
 			a->bps[i] = local_bps[i];
+			a->bp_addrs[i] = local_addrs[i];
+		}
 		a->nbps = nbps;
-		a->has_verify = want_verify;
 		a->installing = false;
 	}
 	mutex_unlock(&armed_lock);
@@ -1682,31 +1813,37 @@ static void arm_task(struct task_struct *task)
 	}
 
 	atomic_inc(&arm_total);
-	if (want_verify)
+	if (added_verify)
 		atomic_inc(&verify_armed_total);
 	atomic_dec(&arm_inflight);
 	if (debug >= 2)
-		pr_info(RKPVB_TAG "armed tid=%d (%lluus)\n", task->pid, (unsigned long long)dt_us);
+		pr_info(RKPVB_TAG "armed tid=%d nbps=%u (%lluus)\n",
+			task->pid, nbps, (unsigned long long)dt_us);
 }
 
-// Lazily append bp_verify to already-armed threads of tgid once i2d_X509 has
+// Lazily append verify_addr to already-armed threads of tgid once i2d_X509 has
 // edited an RKP certificate. Snapshots task refs under armed_lock, registers
 // outside armed_lock, and re-validates under armed_lock to prevent UAF.
-static void rkpvb_arm_verify_tgid(pid_t tgid)
+static void rkpvb_arm_verify_tgid(pid_t tgid, unsigned long verify_addr)
 {
 	struct task_struct **tasks = NULL;
 	size_t cap = 0, n = 0, i;
 	struct armed *a;
 	struct perf_event_attr attr;
 	struct perf_event *bp;
+	unsigned int max_slots;
 
-	if (READ_ONCE(shutting_down) || !bp_verify)
+	if (READ_ONCE(shutting_down) || !verify_addr)
 		return;
+	max_slots = (unsigned int)brps_here();
+	if (max_slots > RKPVB_BP_MAX)
+		max_slots = RKPVB_BP_MAX;
 
 	atomic_inc(&arm_inflight);
 	mutex_lock(&armed_lock);
 	list_for_each_entry(a, &armed_list, node) {
-		if (!a->installing && !a->has_verify && a->nbps < RKPVB_BP_MAX &&
+		if (!a->installing && a->nbps < max_slots &&
+		    !armed_has_addr_locked(a, verify_addr) &&
 		    a->task->tgid == tgid && pid_alive(a->task))
 			cap++;
 	}
@@ -1716,8 +1853,8 @@ static void rkpvb_arm_verify_tgid(pid_t tgid)
 			list_for_each_entry(a, &armed_list, node) {
 				if (n >= cap)
 					break;
-				if (!a->installing && !a->has_verify &&
-				    a->nbps < RKPVB_BP_MAX &&
+				if (!a->installing && a->nbps < max_slots &&
+				    !armed_has_addr_locked(a, verify_addr) &&
 				    a->task->tgid == tgid && pid_alive(a->task)) {
 					get_task_struct(a->task);
 					tasks[n++] = a->task;
@@ -1733,7 +1870,7 @@ static void rkpvb_arm_verify_tgid(pid_t tgid)
 
 		if (!READ_ONCE(shutting_down) && pid_alive(t) && is_target(task_uid(t))) {
 			hw_breakpoint_init(&attr);
-			attr.bp_addr = bp_verify;
+			attr.bp_addr = verify_addr;
 			attr.bp_len = HW_BREAKPOINT_LEN_4;
 			attr.bp_type = HW_BREAKPOINT_X;
 			bp = register_user_hw_breakpoint(&attr, rkpvb_bp_handler, NULL, t);
@@ -1741,10 +1878,12 @@ static void rkpvb_arm_verify_tgid(pid_t tgid)
 				mutex_lock(&armed_lock);
 				a = armed_find_locked(t);
 				if (a && !a->installing && !a->cancel &&
-				    !a->has_verify && a->nbps < RKPVB_BP_MAX &&
+				    a->nbps < max_slots &&
+				    !armed_has_addr_locked(a, verify_addr) &&
 				    !READ_ONCE(shutting_down)) {
-					a->bps[a->nbps++] = bp;
-					a->has_verify = true;
+					a->bps[a->nbps] = bp;
+					a->bp_addrs[a->nbps] = verify_addr;
+					a->nbps++;
 					attached = true;
 				}
 				mutex_unlock(&armed_lock);
@@ -1760,31 +1899,40 @@ static void rkpvb_arm_verify_tgid(pid_t tgid)
 	atomic_dec(&arm_inflight);
 }
 
-// Process-context callback queued from i2d_X509 to lazily attach bp_verify
+struct rkpvb_verify_work {
+	struct callback_head cb;
+	unsigned long verify_addr;
+};
+
+// Process-context callback queued from i2d_X509 to lazily attach verify_addr
 // before the thread returns to user space and calls certificate.verify().
 static void rkpvb_arm_verify_tw(struct callback_head *head)
 {
+	struct rkpvb_verify_work *vw =
+		container_of(head, struct rkpvb_verify_work, cb);
+
 	if (!(current->flags & PF_EXITING))
-		rkpvb_arm_verify_tgid(current->tgid);
-	kfree(head);
+		rkpvb_arm_verify_tgid(current->tgid, vw->verify_addr);
+	kfree(vw);
 	atomic_dec(&pending_tw);
 }
 
-// Queue lazy bp_verify attachment for current's process on TWA_RESUME.
-static void rkpvb_queue_arm_verify(struct task_struct *task)
+// Queue lazy verify_addr attachment for current's process on TWA_RESUME.
+static void rkpvb_queue_arm_verify(struct task_struct *task, unsigned long verify_addr)
 {
-	struct callback_head *tw;
+	struct rkpvb_verify_work *vw;
 
-	if (READ_ONCE(shutting_down) || !bp_verify)
+	if (READ_ONCE(shutting_down) || !verify_addr)
 		return;
-	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-	if (!tw)
+	vw = kzalloc(sizeof(*vw), GFP_ATOMIC);
+	if (!vw)
 		return;
-	init_task_work(tw, rkpvb_arm_verify_tw);
+	vw->verify_addr = verify_addr;
+	init_task_work(&vw->cb, rkpvb_arm_verify_tw);
 	atomic_inc(&pending_tw);
-	if (task_work_add(task, tw, RKPVB_TWA)) {
+	if (task_work_add(task, &vw->cb, RKPVB_TWA)) {
 		atomic_dec(&pending_tw);
-		kfree(tw);
+		kfree(vw);
 	}
 }
 
@@ -2043,6 +2191,42 @@ static void scan_running_appid(int appid)
 		dlog("pulse scan: appid=%d threads=%zu procs=%d\n", appid, n, procs);
 }
 
+// Disarm all currently armed threads belonging to one specific appid (used when
+// an active pulse updates its per-process secondary Conscrypt addresses).
+static void disarm_appid(int appid)
+{
+	LIST_HEAD(dead);
+	struct armed *a, *tmp;
+	int n = 0;
+
+	mutex_lock(&armed_lock);
+	list_for_each_entry_safe(a, tmp, &armed_list, node) {
+		int a_appid;
+		rcu_read_lock();
+		a_appid = (int)(__kuid_val(task_uid(a->task)) % RKPVB_AID_USER_OFFSET);
+		rcu_read_unlock();
+		if (a_appid == appid) {
+			if (a->installing) {
+				a->cancel = true;
+			} else {
+				list_move(&a->node, &dead);
+				hash_del(&a->hash_node);
+				atomic_dec(&armed_now);
+				n++;
+			}
+		}
+	}
+	mutex_unlock(&armed_lock);
+	if (n) {
+		list_for_each_entry(a, &dead, node) {
+			verify_tgid_clear(a->task->tgid);
+			rkpvb_purge_sig_tgid(a->task->tgid);
+		}
+		arm_free_list(&dead);
+		dlog("rearm-disarmed %d thread(s) for appid=%d\n", n, appid);
+	}
+}
+
 // After the apps list shrank or a pulse window expired: free breakpoints of
 // threads whose app is no longer a target and clear stale per-process caches.
 static void disarm_non_targets(void)
@@ -2160,16 +2344,24 @@ static const struct kernel_param_ops apps_ops = {
 module_param_cb(apps, &apps_ops, NULL, 0600);
 MODULE_PARM_DESC(apps, "static app list uid:package,... (root only)");
 
-// Activate or extend a short on-demand window for one app UID ("<uid>" or "<uid>:<ttl_sec>", or "0" to clear).
+// Activate or extend a short on-demand window for one app UID.
+// Accepted formats:
+//   "<uid>" or "<uid>:<ttl_sec>"
+//   "<uid>:<ttl_sec>:<tgid>:<alt_addr_hex>:<alt_enc_hex>:<alt_ver_hex>:<alt_der_mode>"
+//   "0" or "clear" to drop all active pulses.
 static int pulse_set(const char *val, const struct kernel_param *kp)
 {
 	unsigned long raw_uid = 0, ttl = RKPVB_PULSE_DEFAULT_SEC;
+	unsigned long alt_tgid_ul = 0, alt_addr = 0, alt_enc = 0, alt_ver = 0, alt_dmode_ul = 0;
 	unsigned long flags, exp;
 	const char *p = val;
-	char *colon;
-	char buf[40];
+	char buf[160];
+	char *toks[7];
 	size_t nlen;
-	int appid, i, slot = -1, earliest = 0;
+	int ntok = 0, appid, i, slot = -1, earliest = 0;
+	pid_t alt_tgid = 0;
+	int alt_dmode = 0;
+	bool alt_changed = false;
 
 	while (*p == ' ' || *p == '\t' || *p == '\n')
 		p++;
@@ -2190,14 +2382,53 @@ static int pulse_set(const char *val, const struct kernel_param *kp)
 		return 0;
 	}
 
-	colon = strchr(buf, ':');
-	if (colon) {
-		*colon++ = '\0';
-		if (kstrtoul(colon, 10, &ttl))
+	{
+		char *s = buf;
+		while (ntok < 7) {
+			char *c = strchr(s, ':');
+			toks[ntok++] = s;
+			if (!c)
+				break;
+			*c = '\0';
+			s = c + 1;
+		}
+		if (strchr(toks[ntok - 1], ':'))
 			return -EINVAL;
 	}
-	if (kstrtoul(buf, 10, &raw_uid))
+
+	if (kstrtoul(toks[0], 10, &raw_uid))
 		return -EINVAL;
+	if (ntok >= 2 && kstrtoul(toks[1], 10, &ttl))
+		return -EINVAL;
+	if (ntok != 1 && ntok != 2 && ntok != 7)
+		return -EINVAL;
+
+	if (ntok == 7) {
+		if (kstrtoul(toks[2], 10, &alt_tgid_ul) ||
+		    kstrtoul(toks[3], 16, &alt_addr) ||
+		    kstrtoul(toks[4], 16, &alt_enc) ||
+		    kstrtoul(toks[5], 16, &alt_ver) ||
+		    kstrtoul(toks[6], 10, &alt_dmode_ul))
+			return -EINVAL;
+		if (alt_tgid_ul > 0 && alt_tgid_ul <= (unsigned long)INT_MAX &&
+		    alt_addr && user_range_ok(alt_addr, 4)) {
+			alt_tgid = (pid_t)alt_tgid_ul;
+			if (alt_enc && (!user_range_ok(alt_enc, 4) ||
+					(alt_dmode_ul != 1 && alt_dmode_ul != 2))) {
+				alt_enc = 0;
+				alt_ver = 0;
+				alt_dmode_ul = 0;
+			}
+			if (alt_ver && !user_range_ok(alt_ver, 4))
+				alt_ver = 0;
+			alt_dmode = (int)alt_dmode_ul;
+		} else {
+			alt_addr = 0;
+			alt_enc = 0;
+			alt_ver = 0;
+		}
+	}
+
 	appid = (int)(raw_uid % RKPVB_AID_USER_OFFSET);
 	if (appid < RKPVB_AID_APP_START || appid > RKPVB_AID_APP_END)
 		return -EINVAL;
@@ -2220,23 +2451,44 @@ static int pulse_set(const char *val, const struct kernel_param *kp)
 	if (slot >= 0) {
 		if (time_after(exp, pulse_tab[slot].expires))
 			pulse_tab[slot].expires = exp;
-	} else if (pulse_n < RKPVB_MAX_PULSE) {
-		pulse_tab[pulse_n].appid = appid;
-		pulse_tab[pulse_n].expires = exp;
-		pulse_n++;
+		if (alt_tgid &&
+		    (pulse_tab[slot].alt_tgid != alt_tgid ||
+		     pulse_tab[slot].alt_bp_addr != alt_addr ||
+		     pulse_tab[slot].alt_bp_encode != alt_enc ||
+		     pulse_tab[slot].alt_bp_verify != alt_ver ||
+		     pulse_tab[slot].alt_der_mode != alt_dmode)) {
+			pulse_tab[slot].alt_tgid = alt_tgid;
+			pulse_tab[slot].alt_bp_addr = alt_addr;
+			pulse_tab[slot].alt_bp_encode = alt_enc;
+			pulse_tab[slot].alt_bp_verify = alt_ver;
+			pulse_tab[slot].alt_der_mode = alt_dmode;
+			alt_changed = true;
+		}
 	} else {
-		pulse_tab[earliest].appid = appid;
-		pulse_tab[earliest].expires = exp;
+		int dst = (pulse_n < RKPVB_MAX_PULSE) ? pulse_n++ : earliest;
+		pulse_tab[dst].appid = appid;
+		pulse_tab[dst].expires = exp;
+		pulse_tab[dst].alt_tgid = alt_tgid;
+		pulse_tab[dst].alt_bp_addr = alt_addr;
+		pulse_tab[dst].alt_bp_encode = alt_enc;
+		pulse_tab[dst].alt_bp_verify = alt_ver;
+		pulse_tab[dst].alt_der_mode = alt_dmode;
+		alt_changed = (alt_tgid != 0);
 	}
 	spin_unlock_irqrestore(&targets_lock, flags);
 	atomic_inc(&pulse_total);
 
 	if (live && !READ_ONCE(shutting_down)) {
+		if (alt_changed)
+			disarm_appid(appid);
 		scan_running_appid(appid);
 		if (reap_work_on)
 			mod_delayed_work(system_wq, &reap_work, 2 * HZ);
 	}
 	mutex_unlock(&cfg_lock);
+	if (alt_tgid)
+		dlog("pulse alt: appid=%d tgid=%d addr=0x%lx enc=0x%lx ver=0x%lx mode=%d\n",
+		     appid, alt_tgid, alt_addr, alt_enc, alt_ver, alt_dmode);
 	return 0;
 }
 
