@@ -210,7 +210,7 @@ static unsigned long bp_verify;  // VA of EVP_DigestVerify in libcrypto.so
 module_param(bp_verify, ulong, 0400);
 MODULE_PARM_DESC(bp_verify, "user VA of verify entry");
 
-static int der_mode;             // 0=off, 1=classic cert_info (A12-16), 2=flat CRYPTO_BUFFER (A17+)
+static int der_mode;             // 0=off, 1=classic cert_info (A12-16), 2=flat CRYPTO_BUFFER 0xc0 (A17+), 3=flat CRYPTO_BUFFER 0xb0 (GMS 2026+)
 module_param(der_mode, int, 0400);
 MODULE_PARM_DESC(der_mode, "DER struct layout mode");
 
@@ -1029,7 +1029,7 @@ static void rkpvb_encode_hit_with(struct pt_regs *regs, int mode, unsigned long 
 	unsigned long flags;
 	int c_tag, c_coff, c_clen, t_tag, t_coff, t_clen;
 
-	if (!x509 || (mode != 1 && mode != 2) ||
+	if (!x509 || (mode != 1 && mode != 2 && mode != 3) ||
 	    is_duck_current() || !rkpvb_current_eligible())
 		return;
 
@@ -1041,9 +1041,11 @@ static void rkpvb_encode_hit_with(struct pt_regs *regs, int mode, unsigned long 
 		if (peek_user(&exts, cinf + 0x48, sizeof(exts)) || !exts)
 			return;
 	} else {
-		if (peek_user(&exts, x509 + 0xc0, sizeof(exts)) || !exts)
+		unsigned long exts_off = (mode == 3) ? 0xb0UL : 0xc0UL;
+		unsigned long sig_off = (mode == 3) ? 0xc8UL : 0xd8UL;
+		if (peek_user(&exts, x509 + exts_off, sizeof(exts)) || !exts)
 			return;
-		sig_asn1 = x509 + 0xd8;
+		sig_asn1 = x509 + sig_off;
 	}
 
 	if (peek_user(&count, exts, sizeof(count)) || count <= 0 || count > 128)
@@ -1097,7 +1099,8 @@ static void rkpvb_encode_hit_with(struct pt_regs *regs, int mode, unsigned long 
 				tbs_len = enc_len;
 			}
 		} else {
-			if (!peek_user(&cached_buf, x509 + 0xf0, sizeof(cached_buf)) &&
+			unsigned long buf_off = (mode == 3) ? 0xe0UL : 0xf0UL;
+			if (!peek_user(&cached_buf, x509 + buf_off, sizeof(cached_buf)) &&
 			    cached_buf) {
 				unsigned long buf_data = 0, buf_len = 0;
 				if (!peek_user(&buf_data, cached_buf + 8, sizeof(buf_data)) &&
@@ -1153,7 +1156,7 @@ static void rkpvb_encode_hit_with(struct pt_regs *regs, int mode, unsigned long 
 				cache_addr = cinf + 0x50;
 				cache_len = (unsigned int)sizeof(enc_zero);
 			} else if (cached_buf) {
-				cache_addr = x509 + 0xf0;
+				cache_addr = x509 + ((mode == 3) ? 0xe0UL : 0xf0UL);
 				cache_len = (unsigned int)sizeof(unsigned long);
 			}
 
@@ -2414,7 +2417,7 @@ static int pulse_set(const char *val, const struct kernel_param *kp)
 		    alt_addr && user_range_ok(alt_addr, 4)) {
 			alt_tgid = (pid_t)alt_tgid_ul;
 			if (alt_enc && (!user_range_ok(alt_enc, 4) ||
-					(alt_dmode_ul != 1 && alt_dmode_ul != 2))) {
+					alt_dmode_ul < 1 || alt_dmode_ul > 3)) {
 				alt_enc = 0;
 				alt_ver = 0;
 				alt_dmode_ul = 0;
