@@ -11,31 +11,27 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Build libhma_process_guard.so for x86 and x86_64 with NDK 27.2.12479018
+      - name: Prepare NDK 27.2.12479018
+        run: |
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -d "$NDK" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.2.12479018' 'cmake;3.22.1'
+          fi
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+      - name: Build x86 and x86_64 libhma_process_guard.so
         run: |
           set -euo pipefail
-          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          NDK="$SDK/ndk/27.2.12479018"
-          if [ ! -d "$NDK" ]; then
-            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1" >/dev/null
-          fi
-          CMAKE="$SDK/cmake/3.22.1/bin/cmake"
-          NINJA="$SDK/cmake/3.22.1/bin/ninja"
-          if [ ! -x "$CMAKE" ]; then CMAKE="$(which cmake)"; fi
-          if [ ! -x "$NINJA" ]; then NINJA="$(which ninja)"; fi
           mkdir -p out-so-x86
           for ABI in x86 x86_64; do
-            BDIR="$RUNNER_TEMP/build-$ABI"
-            "$CMAKE" -S hma-b14-b15/cpp -B "$BDIR" -G Ninja \
-              -DCMAKE_MAKE_PROGRAM="$NINJA" \
+            cmake -S hma-b14-b15/cpp -B "build-$ABI" -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
               -DANDROID_ABI="$ABI" \
               -DANDROID_PLATFORM=android-29 \
               -DANDROID_STL=c++_static \
               -DCMAKE_BUILD_TYPE=Release
-            "$CMAKE" --build "$BDIR" --target hma_process_guard -j4
-            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$BDIR/libhma_process_guard.so" -o "out-so-x86/$ABI.so"
-            ls -la "out-so-x86/$ABI.so"
+            cmake --build "build-$ABI" --target hma_process_guard -j$(nproc)
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+              "build-$ABI/libhma_process_guard.so" -o "out-so-x86/$ABI.so"
             sha256sum "out-so-x86/$ABI.so"
           done
       - uses: actions/upload-artifact@v4
