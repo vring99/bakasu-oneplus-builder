@@ -1,0 +1,120 @@
+name: Build HMA-OSS B14/B15 (7-KMI KO + Dual-ABI Zygisk SO)
+on:
+  push:
+    branches:
+      - 'build-hma-b14-b15-*'
+  workflow_dispatch:
+
+jobs:
+  build-zygisk-so:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare NDK 27.2.12479018
+        run: |
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -d "$NDK" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.2.12479018' 'cmake;3.22.1'
+          fi
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+      - name: Build arm64-v8a and armeabi-v7a libhma_process_guard.so
+        run: |
+          set -euo pipefail
+          mkdir -p out-so
+          for ABI in arm64-v8a armeabi-v7a; do
+            cmake -S hma-b14-b15/cpp -B "build-$ABI" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-29 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build-$ABI" --target hma_process_guard -j$(nproc)
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+              "build-$ABI/libhma_process_guard.so" -o "out-so/$ABI.so"
+            sha256sum "out-so/$ABI.so"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hma-zygisk-so
+          path: out-so/
+
+  build-ko-official-612:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi: [android16-6.12, android16-6.12-6]
+    env:
+      KMI: ${{ matrix.kmi }}
+      DDK_IMAGE: ghcr.io/ylarod/ddk-min@sha256:fd3ec5cc71d7f2716212e9df8d5674a9afe68fb769282fcac87b83f207f949ee
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore exact official GKI headers & symvers
+        run: |
+          python3 hma-b14-b15/kernel/prepare-kernel.py --kmi "$KMI" \
+            --output "$RUNNER_TEMP/k-$KMI" --artifacts "out-$KMI"
+      - name: Build hma_uid_guard.ko inside pinned DDK
+        run: |
+          set -euo pipefail
+          docker pull "$DDK_IMAGE"
+          cp -r hma-b14-b15/kernel "$RUNNER_TEMP/src-$KMI"
+          chmod +x "$RUNNER_TEMP/src-$KMI/build.sh"
+          docker run --rm --user 0 --entrypoint /bin/sh \
+            --mount "type=bind,source=$RUNNER_TEMP/src-$KMI,target=/work/src" \
+            --mount "type=bind,source=$RUNNER_TEMP/k-$KMI,target=/kernel-env" \
+            --env HMA_KERNEL_SOURCE=/kernel-env/common \
+            --env HMA_KERNEL_BUILD=/kernel-env/out \
+            "$DDK_IMAGE" /work/src/build.sh "$KMI"
+          cp "$RUNNER_TEMP/src-$KMI/hma_uid_guard.ko" "out-$KMI/hma_uid_guard-$KMI.ko"
+          sha256sum "out-$KMI/hma_uid_guard-$KMI.ko"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hma-ko-${{ matrix.kmi }}
+          path: out-${{ matrix.kmi }}/
+
+  build-ko-ddk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kmi: android12-5.10
+            digest: sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e
+          - kmi: android13-5.15
+            digest: sha256:9e68cd9fcab748584755d31ba88ef134efc938dbde17f258c2652315f6cd81cd
+          - kmi: android14-6.1
+            digest: sha256:1dd6ac340b627a90a4031d6d0df6b129d8cc949b139fb56032c898f023d3d5d3
+          - kmi: android15-6.6
+            digest: sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2
+          - kmi: android17-6.18
+            digest: sha256:fb8b66200bf402cf65a751060fc1aa29524b9fa8840feef16c7b196a4f3f0e6e
+    env:
+      KMI: ${{ matrix.kmi }}
+      DDK_IMAGE: ghcr.io/ylarod/ddk-min@${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build hma_uid_guard.ko inside pinned DDK
+        run: |
+          set -euo pipefail
+          mkdir -p "out-$KMI"
+          docker pull "$DDK_IMAGE"
+          cp -r hma-b14-b15/kernel "$RUNNER_TEMP/src-$KMI"
+          chmod +x "$RUNNER_TEMP/src-$KMI/build.sh"
+          docker run --rm --user 0 --entrypoint /bin/sh \
+            --mount "type=bind,source=$RUNNER_TEMP/src-$KMI,target=/work/src" \
+            "$DDK_IMAGE" -c '
+              set -eu
+              KBUILD=$(dirname "$(find /opt /usr /kernel /work /src -maxdepth 5 -name Module.symvers 2>/dev/null | head -n 1)")
+              echo "FOUND KBUILD=$KBUILD"
+              export HMA_KERNEL_BUILD="$KBUILD"
+              /work/src/build.sh "'"$KMI"'"
+            '
+          cp "$RUNNER_TEMP/src-$KMI/hma_uid_guard.ko" "out-$KMI/hma_uid_guard-$KMI.ko"
+          sha256sum "out-$KMI/hma_uid_guard-$KMI.ko"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hma-ko-${{ matrix.kmi }}
+          path: out-${{ matrix.kmi }}/

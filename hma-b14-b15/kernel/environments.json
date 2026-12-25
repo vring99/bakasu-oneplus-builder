@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "compiler_image": "ghcr.io/ylarod/ddk-min@sha256:fd3ec5cc71d7f2716212e9df8d5674a9afe68fb769282fcac87b83f207f949ee",
+  "environments": {
+    "android16-6.12": {
+      "build_id": "14541642",
+      "clang": "clang-r536225",
+      "rust": "rust-1.82.0",
+      "official_artifacts": [
+        {
+          "name": "kernel_aarch64_filegroup_decl.tar.gz",
+          "sha256": "ec6346b37367469e59eb20e5b6048249583aeb9aa317cba1c4ddf19ac98dd47e"
+        },
+        {
+          "name": "kernel-headers.tar.gz",
+          "sha256": "423bf16b5e75714388f8ce72ef26758c053294bab77aebcd6d51bf7df2fabb08"
+        }
+      ],
+      "abi_inputs": {
+        "kernel.config": {
+          "path": "out/.config",
+          "sha256": "e239b50cb4c660493edfdc2ae4908b56cf5cae1e826f71f637da85e4aea3ecd0"
+        },
+        "Module.symvers": {
+          "path": "out/Module.symvers",
+          "sha256": "6889e56eb427705a9002c7b030b2af7b9a6153c874efb1cda5ddaf56be60aa27"
+        },
+        "modpost.c": {
+          "path": "common/scripts/mod/modpost.c",
+          "sha256": "58dcace630b6d46430edd427aee028a7d0a44912db250cec512181300e9b2baa"
+        },
+        "utsrelease.ddk.h": {
+          "path": "out/include/generated/utsrelease.h",
+          "sha256": "f150a1b1c93d33e342e178f2eef1843c3424ae6c1d01e0d1446959c737712604"
+        }
+      }
+    },
+    "android16-6.12-6": {
+      "build_id": "15072794",
+      "clang": "clang-r536225",
+      "rust": "rust-1.82.0",
+      "official_artifacts": [
+        {
+          "name": "kernel_aarch64_filegroup_decl.tar.gz",
+          "sha256": "b4d91ec58cea1854284191627a011bf4ded08cb33a979567dd4d9d2a200c30a9"
+        },
+        {
+          "name": "kernel-headers.tar.gz",
+          "sha256": "91837a08637fe601a712696eccbc97a6e0031d748aa18166899837d54a32f90b"
+        }
+      ],
+      "abi_inputs": {
+        "kernel.config": {
+          "path": "out/.config",
+          "sha256": "9f8edaef4d124eb0f8f972fc4e05ecaf97d4d002d32cc039504eeb5d9a04f241"
+        },
+        "Module.symvers": {
+          "path": "out/Module.symvers",
+          "sha256": "7db1c28046a4bb52e696476537d0f67a37cc8f4ed8119db975d967e2d38e1836"
+        },
+        "modpost.c": {
+          "path": "common/scripts/mod/modpost.c",
+          "sha256": "58dcace630b6d46430edd427aee028a7d0a44912db250cec512181300e9b2baa"
+        },
+        "utsrelease.ddk.h": {
+          "path": "out/include/generated/utsrelease.h",
+          "sha256": "802c38b6274d96e612cd78348faf56ad4ee2d7a7ca3e5c533ca663a421ce1876"
+        }
+      }
+    }
+  }
+}
