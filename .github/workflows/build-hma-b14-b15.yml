@@ -1,4 +1,4 @@
-name: Build HMA-OSS B14/B15 (7-KMI KO + Dual-ABI Zygisk SO)
+name: Build HMA-OSS B14 5-DDK KOs (exact Module.symvers & vermagic)
 on:
   push:
     branches:
@@ -6,94 +6,32 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-zygisk-so:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Prepare NDK 27.2.12479018
-        run: |
-          NDK="$ANDROID_HOME/ndk/27.2.12479018"
-          if [ ! -d "$NDK" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.2.12479018' 'cmake;3.22.1'
-          fi
-          echo "NDK=$NDK" >> "$GITHUB_ENV"
-      - name: Build arm64-v8a and armeabi-v7a libhma_process_guard.so
-        run: |
-          set -euo pipefail
-          mkdir -p out-so
-          for ABI in arm64-v8a armeabi-v7a; do
-            cmake -S hma-b14-b15/cpp -B "build-$ABI" -G Ninja \
-              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-              -DANDROID_ABI="$ABI" \
-              -DANDROID_PLATFORM=android-29 \
-              -DANDROID_STL=c++_static \
-              -DCMAKE_BUILD_TYPE=Release
-            cmake --build "build-$ABI" --target hma_process_guard -j$(nproc)
-            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
-              "build-$ABI/libhma_process_guard.so" -o "out-so/$ABI.so"
-            sha256sum "out-so/$ABI.so"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hma-zygisk-so
-          path: out-so/
-
-  build-ko-official-612:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        kmi: [android16-6.12, android16-6.12-6]
-    env:
-      KMI: ${{ matrix.kmi }}
-      DDK_IMAGE: ghcr.io/ylarod/ddk-min@sha256:fd3ec5cc71d7f2716212e9df8d5674a9afe68fb769282fcac87b83f207f949ee
-    steps:
-      - uses: actions/checkout@v4
-      - name: Restore exact official GKI headers & symvers
-        run: |
-          python3 hma-b14-b15/kernel/prepare-kernel.py --kmi "$KMI" \
-            --output "$RUNNER_TEMP/k-$KMI" --artifacts "out-$KMI"
-      - name: Build hma_uid_guard.ko inside pinned DDK
-        run: |
-          set -euo pipefail
-          docker pull "$DDK_IMAGE"
-          cp -r hma-b14-b15/kernel "$RUNNER_TEMP/src-$KMI"
-          chmod +x "$RUNNER_TEMP/src-$KMI/build.sh"
-          docker run --rm --user 0 --entrypoint /bin/sh \
-            --mount "type=bind,source=$RUNNER_TEMP/src-$KMI,target=/work/src" \
-            --mount "type=bind,source=$RUNNER_TEMP/k-$KMI,target=/kernel-env" \
-            --env HMA_KERNEL_SOURCE=/kernel-env/common \
-            --env HMA_KERNEL_BUILD=/kernel-env/out \
-            "$DDK_IMAGE" /work/src/build.sh "$KMI"
-          cp "$RUNNER_TEMP/src-$KMI/hma_uid_guard.ko" "out-$KMI/hma_uid_guard-$KMI.ko"
-          sha256sum "out-$KMI/hma_uid_guard-$KMI.ko"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hma-ko-${{ matrix.kmi }}
-          path: out-${{ matrix.kmi }}/
-
   build-ko-ddk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - kmi: android12-5.10
             digest: sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e
+            symvers_sha: 26dccaf975765b70355d18d22e16f60148607137a51fa10c46f3df67cfbea049
           - kmi: android13-5.15
             digest: sha256:9e68cd9fcab748584755d31ba88ef134efc938dbde17f258c2652315f6cd81cd
+            symvers_sha: 680a308c27fa58bbab3d3cc28b54216e1eed1212cebd0252d0a9eb77359dd5b0
           - kmi: android14-6.1
             digest: sha256:1dd6ac340b627a90a4031d6d0df6b129d8cc949b139fb56032c898f023d3d5d3
+            symvers_sha: 5e4c2c3a22a455afd5e4c6ca74e5270d64e25b7af115e779d40c5cf4bff105ee
           - kmi: android15-6.6
             digest: sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2
+            symvers_sha: 381a22cec8cf7cdc8097621d5313ef246ae6a5a0fb3c54c214ab40d15765e848
           - kmi: android17-6.18
             digest: sha256:fb8b66200bf402cf65a751060fc1aa29524b9fa8840feef16c7b196a4f3f0e6e
+            symvers_sha: c204a966adb63683a07c684836140e4027597edb8ca72d835cab887ed0438395
     env:
       KMI: ${{ matrix.kmi }}
       DDK_IMAGE: ghcr.io/ylarod/ddk-min@${{ matrix.digest }}
+      SYMVERS_SHA: ${{ matrix.symvers_sha }}
     steps:
       - uses: actions/checkout@v4
       - name: Build hma_uid_guard.ko inside pinned DDK
@@ -105,15 +43,40 @@ jobs:
           chmod +x "$RUNNER_TEMP/src-$KMI/build.sh"
           docker run --rm --user 0 --entrypoint /bin/sh \
             --mount "type=bind,source=$RUNNER_TEMP/src-$KMI,target=/work/src" \
+            --env SYMVERS_SHA="$SYMVERS_SHA" \
             "$DDK_IMAGE" -c '
               set -eu
-              KBUILD=$(dirname "$(find /opt /usr /kernel /work /src -maxdepth 5 -name Module.symvers 2>/dev/null | head -n 1)")
-              echo "FOUND KBUILD=$KBUILD"
+              env | sort
+              KBUILD=""
+              for f in $(find / -maxdepth 6 -name Module.symvers 2>/dev/null); do
+                s=$(sha256sum "$f" | awk "{print \$1}")
+                echo "CANDIDATE $f sha=$s"
+                if [ "$s" = "$SYMVERS_SHA" ]; then
+                  KBUILD=$(dirname "$f")
+                  break
+                fi
+              done
+              test -n "$KBUILD"
+              echo "MATCHED KBUILD=$KBUILD"
+              ls -la "$KBUILD" | head -n 30
               export HMA_KERNEL_BUILD="$KBUILD"
               /work/src/build.sh "'"$KMI"'"
             '
           cp "$RUNNER_TEMP/src-$KMI/hma_uid_guard.ko" "out-$KMI/hma_uid_guard-$KMI.ko"
-          sha256sum "out-$KMI/hma_uid_guard-$KMI.ko"
+          python3 -c '
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          offset = struct.unpack_from("<Q", data, 40)[0]
+          size, count, index = struct.unpack_from("<HHH", data, 58)
+          headers = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * size) for i in range(count)]
+          names = data[headers[index][4]:headers[index][4] + headers[index][5]]
+          secs = {names[h[0]:].split(b"\0", 1)[0].decode(): data[h[4]:h[4] + h[5]] for h in headers if h[1] != 8}
+          v = secs.get("__versions", b"")
+          ext = secs.get("__version_ext_names", b"")
+          modinfo = [x.decode("utf-8","replace") for x in secs.get(".modinfo", b"").split(b"\0") if x.startswith(b"vermagic=")]
+          print("VERMAGIC:", modinfo, "__versions len:", len(v), "ext len:", len(ext))
+          assert len(v) > 0 or b"module_layout" in ext, "Missing module_layout in __versions!"
+          ' "out-$KMI/hma_uid_guard-$KMI.ko"
       - uses: actions/upload-artifact@v4
         with:
           name: hma-ko-${{ matrix.kmi }}
