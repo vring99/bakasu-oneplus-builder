@@ -60,18 +60,14 @@ jobs:
               echo "=== BEFORE utsrelease.h ==="
               cat "$KBUILD/include/generated/utsrelease.h"
               printf "#define UTS_RELEASE \"%s\"\n" "$UTS_REL" > "$KBUILD/include/generated/utsrelease.h"
-              # Restore stock modpost.c if ddk-min patched out CRC/export checks
+              # Restore stock modpost.c (ddk-min comments out check_exports and s->module = exp->module)
               MP="$KSRC/scripts/mod/modpost.c"
-              echo "=== MODPOST CHECK ==="
-              grep -nE "check_exports|exp->module|s->module|add_versions|modversions" "$MP" | head -n 30 || true
-              # Check if ddk-min replaced modpost binary or patched modpost.c / Makefile.modpost
-              grep -nE "KBUILD_MODPOST_WARN|modpost" "$KSRC/scripts/Makefile.modpost" | head -n 20 || true
-              # Restore commented check_exports/s->module if present
               sed -i -E "s|^([[:space:]]*)//[[:space:]]*(check_exports\(mod\);)|\1\2|g" "$MP"
               sed -i -E "s|^([[:space:]]*)//[[:space:]]*(s->module = exp->module;)|\1\2|g" "$MP"
-              # Also check if add_versions was skipped in modpost.c
-              grep -n -C 5 "add_versions(" "$MP" | head -n 30 || true
-              # Rebuild host modpost in KBUILD
+              grep -nE "check_exports\(mod\);|s->module = exp->module;" "$MP"
+              grep -q "^[[:space:]]*check_exports(mod);" "$MP"
+              grep -q "^[[:space:]]*s->module = exp->module;" "$MP"
+              # Rebuild host modpost binary in KBUILD
               case "'"$KMI"'" in
                 android12-5.10) CLANG=clang-r416183b ;;
                 android13-5.15) CLANG=clang-r450784e ;;
@@ -81,11 +77,14 @@ jobs:
               esac
               export PATH="/opt/ddk/clang/$CLANG/bin:$PATH"
               export LD_LIBRARY_PATH="/opt/ddk/clang/$CLANG/lib:/opt/ddk/clang/$CLANG/lib64"
-              # Rebuild scripts/mod/modpost directly with host cc/clang
-              if [ -f "$KBUILD/scripts/mod/modpost" ]; then
-                make -C "$KSRC" O="$KBUILD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 scripts/mod/modpost || true
-              fi
+              rm -f "$KBUILD/scripts/mod/modpost" "$KBUILD/scripts/mod/modpost.o"
+              make -C "$KSRC" O="$KBUILD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 scripts/mod/ || \
+                make -C "$KSRC" O="$KBUILD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 modpost || \
+                make -C "$KSRC" O="$KBUILD" ARCH=arm64 HOSTCC=clang scripts/mod/modpost
+              ls -la "$KBUILD/scripts/mod/modpost"
+              test -x "$KBUILD/scripts/mod/modpost"
               export HMA_KERNEL_BUILD="$KBUILD"
+              export HMA_KERNEL_SOURCE="$KSRC"
               /work/src/build.sh "'"$KMI"'"
             '
           cp "$RUNNER_TEMP/src-$KMI/hma_uid_guard.ko" "out-$KMI/hma_uid_guard-$KMI.ko"
