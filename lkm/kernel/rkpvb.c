@@ -1421,6 +1421,21 @@ static atomic_t poke_cow_ok = ATOMIC_INIT(0);
 static atomic_t poke_cow_fail = ATOMIC_INIT(0);
 static atomic64_t arm_max_us = ATOMIC64_INIT(0);
 static atomic_t arm_inflight = ATOMIC_INIT(0);
+static atomic_t ptrace_yield_total = ATOMIC_INIT(0);
+static atomic_t ptrace_yield_pid = ATOMIC_INIT(0);
+
+#define RKPVB_PTRACE_TRACEME    0L
+#define RKPVB_PTRACE_ATTACH     16L
+#define RKPVB_PTRACE_SETREGSET  0x4205L
+#define RKPVB_PTRACE_SEIZE      0x4206L
+#define RKPVB_NT_ARM_HW_BREAK   0x402UL
+
+// Return true when task is currently attached to a ptrace tracer so we leave
+// every hardware breakpoint slot free for ptrace self-tests and debuggers.
+static inline bool task_is_ptraced(const struct task_struct *t)
+{
+	return t && READ_ONCE(t->ptrace) != 0;
+}
 
 // task_works queued by the kprobes and not yet run. Their callback is module
 // code, so exit waits for this to reach zero before the module can go.
@@ -1543,6 +1558,75 @@ static bool armed_locked(struct task_struct *task)   // armed_lock held
 static void disarm_non_targets(void);
 static struct delayed_work reap_work;
 static bool reap_work_on;
+static struct work_struct ptrace_disarm_work;
+static bool ptrace_work_on;
+
+// Disarm a single thread if currently armed (or cancel an in-flight arm) so
+// ptrace gets all hardware breakpoint slots immediately.
+static void disarm_task(struct task_struct *task)
+{
+	LIST_HEAD(dead);
+	struct armed *a;
+	bool detached = false;
+
+	if (!task)
+		return;
+	mutex_lock(&armed_lock);
+	a = armed_find_locked(task);
+	if (a) {
+		if (a->installing) {
+			a->cancel = true;
+			detached = true;
+		} else {
+			list_move(&a->node, &dead);
+			hash_del(&a->hash_node);
+			atomic_dec(&armed_now);
+			detached = true;
+		}
+	}
+	mutex_unlock(&armed_lock);
+	if (!list_empty(&dead))
+		arm_free_list(&dead);
+	if (detached)
+		atomic_inc(&ptrace_yield_total);
+}
+
+// Async worker: disarm any armed thread that entered ptrace or matches the
+// target pid observed in __arm64_sys_ptrace.
+static void ptrace_disarm_work_fn(struct work_struct *work)
+{
+	LIST_HEAD(dead);
+	struct armed *a, *tmp;
+	pid_t target_pid;
+	int yielded = 0;
+
+	if (READ_ONCE(shutting_down))
+		return;
+	target_pid = (pid_t)atomic_xchg(&ptrace_yield_pid, 0);
+
+	mutex_lock(&armed_lock);
+	list_for_each_entry_safe(a, tmp, &armed_list, node) {
+		bool match = task_is_ptraced(a->task) ||
+			     (target_pid > 0 && a->task->pid == target_pid);
+		if (!match)
+			continue;
+		if (a->installing) {
+			a->cancel = true;
+			yielded++;
+		} else {
+			list_move(&a->node, &dead);
+			hash_del(&a->hash_node);
+			atomic_dec(&armed_now);
+			yielded++;
+		}
+	}
+	mutex_unlock(&armed_lock);
+
+	if (!list_empty(&dead))
+		arm_free_list(&dead);
+	if (yielded)
+		atomic_add(yielded, &ptrace_yield_total);
+}
 
 // Expire timed on-demand pulse windows and return remaining active count.
 static int pulse_prune_expired(bool *expired_any)
@@ -1586,7 +1670,8 @@ static void reap_work_fn(struct work_struct *work)
 
 	mutex_lock(&armed_lock);
 	list_for_each_entry_safe(a, tmp, &armed_list, node) {
-		if (!a->installing && (a->task->exit_state || !pid_alive(a->task))) {
+		if (!a->installing &&
+		    (a->task->exit_state || !pid_alive(a->task) || task_is_ptraced(a->task))) {
 			list_move(&a->node, &dead);
 			hash_del(&a->hash_node);
 			atomic_dec(&armed_now);
@@ -1620,13 +1705,14 @@ static int stats_get(char *buf, const struct kernel_param *kp)
 	pnow = pulse_n;
 	spin_unlock_irqrestore(&targets_lock, flags);
 	return scnprintf(buf, PAGE_SIZE,
-			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d cow_ok=%d cow_fail=%d name_sb=%d pulse_now=%d pulse_total=%d ver_arm=%d\n",
+			 "armed_now=%d arm_total=%d arm_fail=%d arm_max_us=%lld reap_total=%d der_disp=%d der_ver=%d cow_ok=%d cow_fail=%d name_sb=%d pulse_now=%d pulse_total=%d ver_arm=%d pt_yield=%d\n",
 			 atomic_read(&armed_now), atomic_read(&arm_total),
 			 atomic_read(&arm_fail), (long long)atomic64_read(&arm_max_us),
 			 atomic_read(&reap_total), atomic_read(&rkpvb_der_displayed),
 			 atomic_read(&rkpvb_der_verified), atomic_read(&poke_cow_ok),
 			 atomic_read(&poke_cow_fail), atomic_read(&rkpvb_name_patched),
-			 pnow, atomic_read(&pulse_total), atomic_read(&verify_armed_total));
+			 pnow, atomic_read(&pulse_total), atomic_read(&verify_armed_total),
+			 atomic_read(&ptrace_yield_total));
 }
 static int stats_set(const char *val, const struct kernel_param *kp)
 {
@@ -1685,6 +1771,10 @@ static void arm_task(struct task_struct *task)
 
 	if (READ_ONCE(shutting_down) || !bp_addr)
 		return;
+	if (task_is_ptraced(task)) {
+		atomic_inc(&ptrace_yield_total);
+		return;
+	}
 	tuid = task_uid(task);
 	if (!is_target(tuid))
 		return;
@@ -1737,7 +1827,7 @@ static void arm_task(struct task_struct *task)
 	atomic_inc(&arm_inflight);
 	mutex_lock(&armed_lock);
 	if (READ_ONCE(shutting_down) || !pid_alive(task) ||
-	    !is_target(task_uid(task)) || armed_locked(task)) {
+	    task_is_ptraced(task) || !is_target(task_uid(task)) || armed_locked(task)) {
 		mutex_unlock(&armed_lock);
 		atomic_dec(&arm_inflight);
 		kfree(a);
@@ -1847,7 +1937,8 @@ static void rkpvb_arm_verify_tgid(pid_t tgid, unsigned long verify_addr)
 	list_for_each_entry(a, &armed_list, node) {
 		if (!a->installing && a->nbps < max_slots &&
 		    !armed_has_addr_locked(a, verify_addr) &&
-		    a->task->tgid == tgid && pid_alive(a->task))
+		    a->task->tgid == tgid && pid_alive(a->task) &&
+		    !task_is_ptraced(a->task))
 			cap++;
 	}
 	if (cap > 0) {
@@ -1997,9 +2088,68 @@ static int kp_wake_new(struct kprobe *p, struct pt_regs *regs)
 	return 0;
 }
 
+// task_work body: synchronously disarm current before returning to userspace
+// after PTRACE_TRACEME so all BRP slots are free before the tracer writes them.
+static void disarm_self_tw(struct callback_head *head)
+{
+	if (!(current->flags & PF_EXITING))
+		disarm_task(current);
+	kfree(head);
+	atomic_dec(&pending_tw);
+}
+
+// Queue a synchronous TWA_RESUME disarm on task without sleeping.
+static void queue_disarm_task(struct task_struct *task)
+{
+	struct callback_head *tw;
+
+	if (!task || READ_ONCE(shutting_down))
+		return;
+	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+	if (!tw)
+		return;
+	init_task_work(tw, disarm_self_tw);
+	atomic_inc(&pending_tw);
+	if (task_work_add(task, tw, RKPVB_TWA)) {
+		atomic_dec(&pending_tw);
+		kfree(tw);
+	}
+}
+
+// Yield hardware breakpoint slots when an app initiates ptrace self-tests
+// (PTRACE_TRACEME, PTRACE_ATTACH, PTRACE_SEIZE, or NT_ARM_HW_BREAK write).
+static int kp_sys_ptrace(struct kprobe *p, struct pt_regs *regs)
+{
+	const struct pt_regs *uregs;
+	long req;
+	pid_t pid;
+	unsigned long addr;
+
+	if (READ_ONCE(shutting_down) || atomic_read(&armed_now) <= 0)
+		return 0;
+	uregs = (const struct pt_regs *)regs->regs[0];
+	if (!uregs)
+		return 0;
+	req = (long)uregs->regs[0];
+	pid = (pid_t)uregs->regs[1];
+	addr = (unsigned long)uregs->regs[2];
+
+	if (req == RKPVB_PTRACE_TRACEME) {
+		queue_disarm_task(current);
+	} else if (req == RKPVB_PTRACE_ATTACH || req == RKPVB_PTRACE_SEIZE ||
+		   (req == RKPVB_PTRACE_SETREGSET && addr == RKPVB_NT_ARM_HW_BREAK)) {
+		if (pid > 0)
+			atomic_set(&ptrace_yield_pid, pid);
+		if (ptrace_work_on)
+			schedule_work(&ptrace_disarm_work);
+	}
+	return 0;
+}
+
 static struct kprobe kp_cc = { .symbol_name = "commit_creds" };
 static struct kprobe kp_wn = { .symbol_name = "wake_up_new_task" };
-static bool kp_cc_on, kp_wn_on;
+static struct kprobe kp_pt = { .symbol_name = "__arm64_sys_ptrace" };
+static bool kp_cc_on, kp_wn_on, kp_pt_on;
 
 // ---- the same two hooks from tracepoints, for kernels without kprobes -------
 #ifdef CONFIG_TRACEPOINTS
@@ -2122,6 +2272,10 @@ static void scan_running(void)
 			set_tgid_state(g->tgid, proc_born(g), 'U');
 		procs++;
 		for_each_thread(g, t) {
+			if (task_is_ptraced(t)) {
+				atomic_inc(&ptrace_yield_total);
+				continue;
+			}
 			if (n >= capacity) {
 				overflow = true;
 				break;
@@ -2177,6 +2331,10 @@ static void scan_running_appid(int appid)
 				       is_duck_uid(uid) ? 'U' : 'Y');
 		procs++;
 		for_each_thread(g, t) {
+			if (task_is_ptraced(t)) {
+				atomic_inc(&ptrace_yield_total);
+				continue;
+			}
 			if (n >= capacity)
 				break;
 			get_task_struct(t);
@@ -2531,9 +2689,15 @@ static void rkpvb_teardown(void)
 		unregister_kprobe(&kp_cc);           // waits for running pre-handlers
 	if (kp_wn_on)
 		unregister_kprobe(&kp_wn);
-	kp_cc_on = kp_wn_on = false;
+	if (kp_pt_on)
+		unregister_kprobe(&kp_pt);
+	kp_cc_on = kp_wn_on = kp_pt_on = false;
 	tp_hooks_off();
 
+	if (ptrace_work_on) {
+		cancel_work_sync(&ptrace_disarm_work);
+		ptrace_work_on = false;
+	}
 	if (reap_work_on) {
 		cancel_delayed_work_sync(&reap_work);
 		reap_work_on = false;
@@ -2587,6 +2751,11 @@ static int hooks_on(void)
 		ret = register_kprobe(&kp_wn);
 		if (!ret) {
 			kp_wn_on = true;
+			kp_pt.pre_handler = kp_sys_ptrace;
+			if (!register_kprobe(&kp_pt))
+				kp_pt_on = true;
+			else
+				dlog("optional ptrace yield kprobe unavailable\n");
 			hooks = "kprobes";
 			return 0;
 		}
@@ -2615,6 +2784,9 @@ static int __init rkpvb_init(void)
 	if (!all_apps && !READ_ONCE(on_demand) && duck_uid < 0 && !apps_n)
 		return -EINVAL;
 	mutex_lock(&cfg_lock);
+
+	INIT_WORK(&ptrace_disarm_work, ptrace_disarm_work_fn);
+	ptrace_work_on = true;
 
 	ret = hooks_on();
 	if (ret) {
