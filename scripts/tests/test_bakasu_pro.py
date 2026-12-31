@@ -25,6 +25,7 @@ KERNEL_PINS = {
     "35345": "ffd374c019aefacf103452c2148ba6c51dc496c6",
     "35355": "047e00cc2eee679066e2151a135270cdf42c1096",
     "35365": "3d2a9ac4a49c48cdeba78d50083d23cbf3e74759",
+    "35375": "5f1a95db107d40334968fe35e35c1a7f1a96e9e9",
 }
 FULL_ENTRIES = {"Build Kernel OnePlus MTK.yml": 21, "Build Kernel OnePlus Snapdragon.yml": 51}
 BASH = os.environ.get("BAKASU_TEST_BASH", "bash")
@@ -55,12 +56,12 @@ class ProWorkflowTests(unittest.TestCase):
     def test_source_preflight_checks_latest_release(self):
         job = read("bakasu-source-check.yml")["jobs"]["verify-source"]
         run = next(s["run"] for s in job["steps"] if "scripts/checkout_bakasu.sh" in s.get("run", ""))
-        self.assertIn('scripts/checkout_bakasu.sh" ' + KERNEL_PINS["35365"], run)
-        self.assertIn("grep -Fx 'KSU_VERSION := 35365'", run)
+        self.assertIn('scripts/checkout_bakasu.sh" ' + KERNEL_PINS["35375"], run)
+        self.assertIn("grep -Fx 'KSU_VERSION := 35375'", run)
         self.assertIn("scripts/check_bakasu_proc_native.py", run)
         self.assertIn("grep -Fx '4.3.0'", run)
-        self.assertIn('extra["managerVersionCode"] = 35365', run)
-        self.assertIn('const MAINTENANCE_VERSION_CODE: u32 = 35365;', run)
+        self.assertIn('extra["managerVersionCode"] = 35375', run)
+        self.assertIn('const MAINTENANCE_VERSION_CODE: u32 = 35375;', run)
         self.assertIn("kernelsu-objs += feature/proc_app_access.o", run)
         self.assertIn("kernelsu-objs += feature/proc_app_query.o", run)
 
@@ -69,6 +70,7 @@ class ProWorkflowTests(unittest.TestCase):
             steps = next(iter(read(name)["jobs"].values()))["steps"]
             check = next(s for s in steps if s.get("name") == "Verify BakaSU Pro native proc integration")
             self.assertIn("inputs.BAKASU_VERSION == '35355'", check["if"])
+            self.assertIn("inputs.BAKASU_VERSION == '35375'", check["if"])
             self.assertIn("scripts/check_bakasu_proc_native.py", check["run"])
 
     def test_full_matrix_preserves_entries_and_excludes_k40(self):

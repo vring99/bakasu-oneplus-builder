@@ -18,6 +18,7 @@ export GIT_SSH_COMMAND GIT_TERMINAL_PROMPT=0
 
 source_branch=codex/build-35233
 case "$pin" in
+    5f1a95db107d40334968fe35e35c1a7f1a96e9e9) source_branch=codex/native-patch-auth ;;
     3d2a9ac4a49c48cdeba78d50083d23cbf3e74759) source_branch=codex/native-patch-auth ;;
     047e00cc2eee679066e2151a135270cdf42c1096) source_branch=codex/maple-uid-priority-compat-20261212 ;;
 esac
