@@ -51,6 +51,7 @@ jobs:
           }
           EOF
           bash "$GITHUB_WORKSPACE/scripts/checkout_bakasu.sh" 5f1a95db107d40334968fe35e35c1a7f1a96e9e9
+          python3 "$GITHUB_WORKSPACE/scripts/audit_bakasu_release.py" KernelSU
           python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_proc_native.py" .
           grep -A1 -F 'if (which == PRIO_USER)' KernelSU/kernel/feature/proc_app_query.c | grep -F 'return false;'
           echo 'BakaSU PRIO_USER aggregate delegates to the native syscall chain'
@@ -88,6 +89,7 @@ jobs:
             cd KernelSU
             export CC="$(command -v clang)"
             test -x "$CC"
+            export PYTHONPATH="$PWD/scripts/tests${PYTHONPATH:+:$PYTHONPATH}"
             python3 -m unittest -v scripts.tests.test_lsm_scoped scripts.tests.test_proc_app_access scripts.tests.test_proc_native_integration scripts.tests.test_manager_certificate_rotation scripts.tests.test_signing_rotation_packaging scripts.tests.test_uid_policy
           )
           if compgen -G "$RUNNER_TEMP/bakasu-ssh.*"; then

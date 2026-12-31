@@ -1158,6 +1158,10 @@ jobs:
         if: inputs.BAKASU_VERSION == '35345' || inputs.BAKASU_VERSION == '35355' || inputs.BAKASU_VERSION == '35365' || inputs.BAKASU_VERSION == '35375'
         run: python3 "$GITHUB_WORKSPACE/scripts/check_bakasu_proc_native.py" "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform"
 
+      - name: Audit BakaSU Pro release identity
+        if: inputs.BAKASU_VERSION == '35375'
+        run: python3 "$GITHUB_WORKSPACE/scripts/audit_bakasu_release.py" "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/KernelSU"
+
       - name: Complete upstream SUSFS kallsyms host-tool integration
         if: env.KERNEL_VERSION != '6.18'
         run: |
